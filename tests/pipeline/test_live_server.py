@@ -3,6 +3,7 @@
 import http.client
 import json
 import struct
+import time
 
 import cv2
 import numpy as np
@@ -111,6 +112,45 @@ def test_film_from_the_phone_is_worked_on_at_once(both):
     assert (kind, name, args["size"]) == ("video", "Room 7", [6.2, 3.9, 2.8])
     files = list((p.data / "files").iterdir())
     assert len(files) == 1 and str(files[0]) == args["file"] and files[0].read_bytes() == b"0123456789"
+
+
+def test_nonsense_is_refused_not_stored(both):
+    p, laptop, phone, asked = both
+    key, mine = dict(X_Key=p.key), dict(X_Namma="1")
+    for body in (b'{"x": 1e999}', b'{"x": NaN}', b'[1]', b'{'):
+        assert phone("POST", "/live", body, **key)[0] == 400
+    for more in (dict(pictures=["a"]), dict(marks=[1]), dict(joins=[1]), dict(joins={"a": [0] * 16}), dict(seconds="long")):
+        assert phone("POST", "/done", dict(capture="cap_abcdefgh2345", pictures=[], **more) if "pictures" not in more else dict(capture="cap_abcdefgh2345", **more), **key)[0] == 400
+    for size in ("-6 -4 -3", "0 0 0", "6,21", "big"):
+        assert phone("POST", "/video?room=R&size=" + size.replace(" ", "%20"), b"film", **key)[0] == 400
+    assert phone("GET", "/capture/%00", **key)[0] == laptop("GET", "/%00")[0] == 404
+    assert laptop("GET", "/api/state")[1]["coming"] == [] and not asked
+    assert laptop("POST", "/api/job", dict(kind="scan"), **mine)[0] == 400
+
+
+def test_picture_after_done_does_not_open_the_recording_again(both):
+    p, laptop, phone, asked = both
+    for i in (1, 2):
+        assert phone("POST", "/picture", shot(i), X_Key=p.key)[0] == 200
+    assert phone("POST", "/done", dict(capture="cap_abcdefgh2345", pictures=[1, 2]), X_Key=p.key)[1]["job"]
+    assert phone("POST", "/picture", shot(3), X_Key=p.key)[1]["closed"]
+    assert laptop("GET", "/api/state")[1]["coming"] == [] and len(asked) == 1
+
+
+def test_upload_that_breaks_off_leaves_nothing(both):
+    p, _, phone, _ = both
+    c = http.client.HTTPConnection("127.0.0.1", phone.port, timeout=20)
+    c.putrequest("POST", "/video?name=a.mp4&room=R")
+    c.putheader("X-Key", p.key)
+    c.putheader("Content-Length", "1000000")
+    c.endheaders()
+    c.send(b"x" * 1000)
+    c.close()
+    for _ in range(50):
+        time.sleep(0.1)
+        if not list((p.data / "files").iterdir()):
+            break
+    assert not list((p.data / "files").iterdir())
 
 
 def test_job_that_was_killed_says_so(tmp_path):

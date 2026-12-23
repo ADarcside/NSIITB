@@ -31,6 +31,23 @@ class Surface(NamedTuple):
     weight: np.ndarray
     axis: np.ndarray                      # 0 x, 1 y, 2 z: the axis the surface faces most
 
+    def sides(self, voxel: float) -> Tuple[np.ndarray, np.ndarray]:
+        """Every point stands for a small tile. Its two sides, so long that the tiles fit together without gaps."""
+        n, a = self.normal.astype(float), self.axis.astype(int)
+        rows = np.arange(len(n))
+        b, c = (a + 1) % 3, (a + 2) % 3
+        u, v = np.zeros_like(n), np.zeros_like(n)
+        u[rows, b] = v[rows, c] = voxel
+        u[rows, a] = np.clip(-voxel * n[rows, b] / n[rows, a], -1.1 * voxel, 1.1 * voxel)
+        v[rows, a] = np.clip(-voxel * n[rows, c] / n[rows, a], -1.1 * voxel, 1.1 * voxel)
+        return u, v
+
+    def scattered(self, voxel: float) -> np.ndarray:
+        """One point anywhere on each tile. The points themselves stand in rows, which look like walls along the axes of the map."""
+        u, v = self.sides(voxel)
+        r = np.random.default_rng(0).uniform(-0.5, 0.5, (2, len(u), 1))
+        return self.xyz + r[0] * u + r[1] * v
+
 
 @nb.njit(cache=True, fastmath=True)
 def _judge(z: np.ndarray, fx: float, fy: float, cx: float, cy: float, near: float, far: float, exact: bool):

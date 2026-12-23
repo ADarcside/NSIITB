@@ -1,15 +1,17 @@
 """From a recording to a room that can be walked in (pipeline/live/scene.py, names.py, fixes.py, align.py)."""
 
 import json
+from concurrent.futures import ThreadPoolExecutor
 
 import numpy as np
 import pytest
+from scipy.spatial.transform import Rotation
 
 from pipeline import scan as sc
 from pipeline.live import fixes
 from pipeline.live.align import align, join_parts
 from pipeline.live.plan import in_room
-from pipeline.live.scene import build
+from pipeline.live.scene import build, to_tape
 from tests.pipeline.rooms import SIZE, camera, record, walk
 
 
@@ -46,8 +48,8 @@ def test_sizes_in_feet_are_not_believed(tmp_path):
 def test_quick_fixes_and_undo(room):
     def bed_at():
         s, _, _ = in_room(room)
-        c = s["rgb"]                                                   # the bed is the only red thing
-        return np.median(s["world"][(c[:, 0] > c[:, 1] + 0.2) & (np.abs(c[:, 1] - c[:, 2]) < 0.08) & (s["world"][:, 1] > 0.5), 0])
+        c = s["rgb"]                                                   # the bed is the only red thing; its free end
+        return np.percentile(s["world"][(c[:, 0] > c[:, 1] + 0.2) & (np.abs(c[:, 1] - c[:, 2]) < 0.08) & (s["world"][:, 1] > 0.5), 0], 97)
 
     before, at = (room / "full.spz").read_bytes(), bed_at()
     r = fixes.Room(room)
@@ -66,6 +68,45 @@ def test_quick_fixes_and_undo(room):
     again.actions = []
     again.save()
     assert (room / "full.spz").read_bytes() == before
+
+
+def test_fixes_that_make_no_sense_are_refused(room):
+    walk = fixes.walkable(room)
+    assert walk > 3
+    page = lambda what, body: fixes.from_page(room, what, body, room.parent.parent)
+    assert "error" in page("fixes", {})                                # not the same as "undo everything"
+    nan = float("nan")
+    boxes = [dict(x=nan, z=0, length=1, width=1), dict(x=0, z=0, length=-1, width=1), dict(x=0, z=0, length=1, width=1, y0=1.0, y1=0.5)]
+    bed = next(t for t in fixes.things(room)["things"] if t["name"].startswith("Bed"))
+    steps = [dict(do="box", to=b, name="Box") for b in boxes] + [dict(do="move", thing=bed, to=dict(x=bed["x"], z=bed["z"], lift=5))]
+    assert len(page("fixes", dict(actions=steps))["failed"]) == 4
+    assert "NaN" not in (room / "pois.json").read_text(encoding="utf-8") + (room / "build.json").read_text(encoding="utf-8")
+    names = [t["name"] for t in fixes.things(room)["things"]]
+    assert "error" in page("name", dict(old=names[0], new=names[1].rstrip("?")))
+    across = [dict(do="box", to=dict(x=0.0, z=0.0, length=0.4, width=SIZE[1], y0=0.0, y1=1.0), name="Shelf")]
+    floor = page("fixes", dict(actions=across))["floor"]
+    assert floor[1] < 0.75 * floor[0]                                  # the page tells the person
+
+
+def test_two_pages_save_at_once(room):
+    steps = lambda x: [dict(do="box", to=dict(x=x, z=0.0, length=0.4, width=0.4, y0=0.0, y1=0.4), name="Box")]
+    with ThreadPoolExecutor() as pool:
+        assert list(pool.map(lambda x: fixes.save_steps(room, steps(x)), (0.2, 0.6, 1.0))) == [[], [], []]
+
+
+@pytest.mark.parametrize("tape, says", [((6.6, 3.4, 2.6), "Check the length"), ((5, 3.4, 2.6), ""), ((5, 2.6, 2.6), "Check the width"), ((5, 3.4, 3.3), "Check the height")])
+def test_a_wrong_tape_is_noticed(tape, says):
+    size, rng = np.array(SIZE), np.random.default_rng(0)
+    u = rng.uniform(-0.5, 0.5, (30000, 3)) * size
+    axis, way = rng.integers(0, 3, len(u)), rng.choice([-1, 1], len(u))
+    normal = np.zeros_like(u)
+    u[np.arange(len(u)), axis], normal[np.arange(len(u)), axis] = way * size[axis] / 2, -way
+    turn = Rotation.from_euler("y", 8, degrees=True).as_matrix()       # nobody starts exactly along a wall
+    xyz = (u[:, [0, 2, 1]] + [0, size[2] / 2, 0] + rng.normal(0, 0.015, u.shape)) @ turn.T
+    fit = sc.solve(dict(xyz=xyz, normal=normal[:, [0, 2, 1]] @ turn.T, alpha=np.ones(len(u)), rgb=np.full(u.shape, 0.5)), tape, up=np.array([0.0, 1, 0]), metres=True)
+    stretch, note = to_tape(fit.found, tape)
+    assert np.allclose(fit.found, size, atol=0.03) and all(fit.seen)
+    assert (says in note) if says else not note
 
 
 def drifted(poses, seed=1, size=0.012, degrees=0.25):

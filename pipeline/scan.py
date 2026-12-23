@@ -55,6 +55,7 @@ class Fit(NamedTuple):
     floor_rms: float              # how rough the floor is (m)
     wrong: Optional[int]          # side whose given size does not fit (0 length, 1 width, 2 height)
     note: str
+    seen: Tuple[bool, bool, bool] = (True, True, True)                 # sides that were measured from wall to wall
 
 
 # ---------- reading and writing scans ----------
@@ -334,19 +335,72 @@ def peaks(v, extent):
     return out
 
 
-def is_wall(along, axis, at, side):
-    """Is there really a wall (or ceiling) in this place: much of it covered with points, and nothing behind it?"""
-    if (side * (along[:, axis] - at) > 0.15).mean() > 0.015:
-        return False
-    on = along[np.abs(along[:, axis] - at) < 0.1]
-    cells = 1
-    where = np.zeros(len(on), int)
+class End(NamedTuple):
+    """The outermost surface at one end of a side."""
+    at: float
+    cover: float                  # how much of that end it covers, 0 to 1
+    square: float                 # how much of what is there faces into the room, 0 to 1
+
+    @property
+    def seen(self) -> bool:
+        """Was a wall filmed there, or do the pictures just end?"""
+        return self.cover >= 0.17 and self.square >= 0.3
+
+
+def outer_wall(along, facing, axis, way, behind=0.015) -> End:
+    """What looks like a wall at one end of a side (way -1 or 1): it faces into the room, covers part of the end, and hardly
+    anything lies behind it. In metres."""
+    v = way * along[:, axis]
+    order, n = np.sort(v), len(v)
+    where, cells = np.zeros(n, int), 1
     for k in {0, 1, 2} - {axis}:
         a, b = np.percentile(along[:, k], [1, 99])
-        n = max(1, int((b - a) / 0.25))
-        where = where * n + ((on[:, k] - a) / (b - a) * n).astype(int).clip(0, n - 1)
-        cells *= n
-    return bool(len(np.unique(where)) > 0.35 * cells)
+        count = max(1, int((b - a) / 0.25))
+        where = where * count + ((along[:, k] - a) / max(b - a, 1e-9) * count).astype(int).clip(0, count - 1)
+        cells *= count
+    cells = min(cells, 1.15 * len(np.unique(where)))                   # a corridor with a bend does not fill its box
+    inward = np.ones(n, bool) if facing is None else -way * facing[:, axis] > 0.7
+    best, place = 0.0, float(order[int(0.99 * (n - 1))])
+    for at in np.arange(order[int(0.998 * (n - 1))], order[0], -0.025):
+        if n - np.searchsorted(order, at + 0.12) > behind * n:
+            break
+        on = inward & (np.abs(v - at) < 0.08)
+        cover = len(np.unique(where[on])) / cells
+        if cover > 1.02 * best:
+            best, place = cover, float(np.median(v[on]))
+    near = np.abs(v - place) < 0.08
+    place = float(np.median(v[near & inward])) if (near & inward).any() else place
+    return End(way * place, best, float((near & inward).sum() / max(near.sum(), 1)))
+
+
+def walls_in_metres(along, facing, size, pair):
+    """Floor, ceiling and walls of a scan that is already in metres and stands upright. Every side is measured by itself; the size
+    from the tape only decides where nobody filmed the end. pair(k): the two strongest surfaces along direction k.
+    Returns which direction is length, width and height, both ends of each, which sides were seen from wall to wall, a remark."""
+    ends = [[outer_wall(along, facing, k, way, 0.04 if k == 1 and way > 0 else 0.015) for way in (-1, 1)] for k in range(3)]
+    seen = [a.seen and b.seen for a, b in ends]
+    limits = [np.percentile(along[:, k], [1, 99]) for k in range(3)]
+    if size is None:
+        chosen = [(e[0].at, e[1].at) if seen[k] else tuple(pair(k)) for k, e in enumerate(ends)]
+        chosen[1] = chosen[1][0], max(chosen[1][1], ends[1][1].at)     # a shelf is not the ceiling
+        spans = [b - a for a, b in chosen]
+        perm = (0, 2, 1) if spans[0] >= spans[2] else (2, 0, 1)
+        return perm, [chosen[k] for k in perm], tuple(bool(seen[k]) for k in perm), ""
+    span = [b.at - a.at for a, b in ends]
+    perm = min(((0, 2, 1), (2, 0, 1)), key=lambda q: sum(abs(np.log(size[j] / span[q[j]])) * (1 if seen[q[j]] else 0.3) for j in (0, 1)))
+    chosen, notes = [], []
+    for j, k in enumerate(perm):
+        (low, high), name, want = ends[k], ("length", "width", "height")[j], size[j]
+        a, b = low.at, high.at
+        far = max(b, limits[k][1]) - min(a, limits[k][0])              # as far as anything was seen
+        if abs(np.log(want / (b - a))) > 0.06:
+            hidden = j < 2 and seen[k] and 0.2 < want - (b - a) < 0.75 and min(low.cover, high.cover) < 0.5
+            if hidden or (not seen[k] and want > min(far - 0.15, 0.97 * far)):
+                notes.append(f"Measured {name} {b - a:.2f} m, given {want:.2f} m. The given one is used: something may hide the wall." if hidden else
+                             f"The {name} is from the sizes you gave: " + ("the ceiling was hardly filmed." if j == 2 else "one end was not filmed."))
+                a, b = (a, a + want) if k == 1 or high.cover < low.cover else (b - want, b)
+        chosen.append((a, b))
+    return perm, chosen, tuple(bool(seen[k]) for k in perm), " ".join(notes)
 
 
 def stretch(pair, ends, margin):
@@ -357,13 +411,24 @@ def stretch(pair, ends, margin):
     return a, b
 
 
+def wall_pairs(v, extent):
+    """Possible pairs of walls along one direction: (one, other, how good)."""
+    order, found = np.sort(v), []
+    for (p, u), (q, w) in itertools.combinations(peaks(v, extent), 2):
+        p, q = min(p, q), max(p, q)
+        inside = (np.searchsorted(order, q + 0.01 * extent) - np.searchsorted(order, p - 0.01 * extent)) / len(v)
+        if inside > 0.6:
+            found.append((p, q, np.sqrt(min(u, w)) * inside ** 8))      # strong, and nearly everything between
+    return found or [(*np.percentile(v, [1, 99]), 0.1)]
+
+
 def solve(scan: Splats, size: Optional[Sequence[float]] = None, flip: bool = False,
           up: Optional[np.ndarray] = None, seed: int = 0, metres: bool = False) -> Fit:
     """Find floor, walls and ceiling, and from them level, heading and scale.
 
     size    length, width, height in metres from a tape or plan; None if the scan is already in metres
     up      the scan's up direction, if known; flip turns the result upside down
-    metres  the scan is in metres and size is known too: the scale stays, and walls that were not filmed go where the tape says
+    metres  the scan is in metres (up has to be given): the scale stays, and walls that were not filmed go where the tape says
     """
     rng = np.random.default_rng(seed)
     ok = scan["alpha"] > 0.5
@@ -377,23 +442,18 @@ def solve(scan: Splats, size: Optional[Sequence[float]] = None, flip: bool = Fal
     frames = [] if up is not None else room_frames(planes(pts, rng, 0.004 * extent)) + [np.eye(3)]
     axes = align(pts[:40000], frames, extent, up)
     along = pts @ axes.T
-    flat = [peaks(along[:, k], extent) for k in range(3)]
+    if metres:
+        facing = None if scan.get("normal") is None else scan["normal"][ok][near][pick] @ axes.T
+        def strongest(k: int) -> Tuple[float, float]:
+            pair = max(wall_pairs(along[:, k], extent), key=lambda t: t[2])[:2]
+            return pair if k == 1 else stretch(pair, np.percentile(along[:, k], [1, 99]), 0.1)      # furniture may hide a wall
+        (il, iw, ih), chosen, seen, note = walls_in_metres(along, facing, size, strongest)
+        chosen = {k: v for k, v in zip((il, iw, ih), chosen)}
+        return placed(pts, axes, (il, iw, ih), chosen, axes[ih], 1.0, None, note, seen)
     order = [np.sort(along[:, k]) for k in range(3)]
-
     ends = [np.percentile(along[:, k], [1, 99]) for k in range(3)]     # where the points themselves end
     spread = np.array([b - a for a, b in ends])
-    pairs = []                                                         # possible wall pairs on each side
-    for k in range(3):
-        found = []
-        for (p, u), (q, v) in itertools.combinations(flat[k], 2):
-            p, q = min(p, q), max(p, q)
-            inside = (np.searchsorted(order[k], q + 0.01 * extent)
-                      - np.searchsorted(order[k], p - 0.01 * extent)) / len(pts)
-            if inside > 0.6:
-                found.append((p, q, np.sqrt(min(u, v)) * inside ** 8))      # strong, and nearly everything between
-        if not found:
-            found = [(*ends[k], 0.1)]
-        pairs.append(found)
+    pairs = [wall_pairs(along[:, k], extent) for k in range(3)]
 
     wrong, note = None, ""                                            # side whose tape reading does not fit
     if size is None:                                                   # the scan is already in metres
@@ -410,9 +470,7 @@ def solve(scan: Splats, size: Optional[Sequence[float]] = None, flip: bool = Fal
         perms = [p for p in itertools.permutations(range(3)) if up is None or p[2] == 1]
         sides, rough = [0, 1, 2], None
         middle = np.array([np.subtract(*np.percentile(along[:, k], [95, 5])) for k in range(3)])
-        if metres:
-            perms, rough = sorted(perms, key=lambda p: np.abs(np.log(size / spread[list(p)])).sum()), 1.0
-        elif (spread / middle).max() < 1.3:                            # clean scan: the points end at the walls
+        if (spread / middle).max() < 1.3:                            # clean scan: the points end at the walls
             if up is None and size[2] < 0.88 * min(size[:2]):
                 perms = [p for p in perms if p[2] == np.argmin(spread)]
             best = (9e9,)
@@ -454,24 +512,12 @@ def solve(scan: Splats, size: Optional[Sequence[float]] = None, flip: bool = Fal
             want = size[k] if k != wrong else 0.98 * s * spread[i]     # do not use a wrong tape reading
             a, b = max(pairs[i], key=lambda t: t[2] ** 0.5 * bell(s * (t[1] - t[0]) / want, 0.12))[:2]
             gap = want / s - (b - a)
-            if metres and abs(gap) > 0.05 * want / s:                  # is the tape wrong, or was an end not filmed?
-                a, b = max(pairs[i], key=lambda t: t[2])[:2]
-                a, b = stretch((a, b), ends[i], 0.1) if k < 2 else (a, max(b, ends[i][1]))
-                gap = want / s - (b - a)
-                seen = [is_wall(along, i, e, d) for e, d in ((a, -1), (b, 1))]
-                if all(seen) or gap < 0:
-                    chosen[i] = (a, b)                                 # to_tape in the builder tells the person
-                    continue
-                if k == 2 or seen[0] != seen[1]:
-                    chosen[i] = (a, b + gap) if k == 2 or seen[0] else (a - gap, b)
-                    continue
             if k < 2 and gap > 0.07 * want / s:                        # furniture hid a wall: use the size
                 under = np.searchsorted(order[i], a) - np.searchsorted(order[i], a - gap)
                 over = np.searchsorted(order[i], b + gap) - np.searchsorted(order[i], b)
                 a, b = (a - gap, b) if under > over else (a, b + gap)
             chosen[i] = (a, b)
         il, iw, ih = perm
-        s = 1.0 if metres else s
 
     a, b = chosen[ih][:2]
     h = (along[:, ih] - a) / (b - a)
@@ -486,7 +532,14 @@ def solve(scan: Splats, size: Optional[Sequence[float]] = None, flip: bool = Fal
         vote = 1.0
     up = axes[ih].copy()
     if (vote < 0) != flip:
-        up, a, b = -up, -b, -a
+        up, chosen[ih] = -up, (-b, -a)
+    return placed(pts, axes, (il, iw, ih), chosen, up, s, wrong, note)
+
+
+def placed(pts, axes, order, chosen, up, s, wrong, note, seen=(True, True, True)) -> Fit:
+    """The fit for walls that are known: chosen has both ends of every direction, order says which is length, width and height."""
+    il, iw, ih = order
+    a, b = chosen[ih][:2]
     x = axes[il]
     z = np.cross(x, up)
     side = np.sign(z @ axes[iw])
@@ -498,7 +551,7 @@ def solve(scan: Splats, size: Optional[Sequence[float]] = None, flip: bool = Fal
     floor = s * (pts @ up - a)
     floor = floor[np.abs(floor) < 0.05]
     rough = float(np.sqrt(np.mean(floor ** 2))) if len(floor) else 0.0
-    return Fit(m, s, s * np.array([xb - xa, zb - za, b - a]), rough, wrong, note)
+    return Fit(m, s, s * np.array([xb - xa, zb - za, b - a]), rough, wrong, note, seen)
 
 
 # ---------- floor map ----------
@@ -618,8 +671,11 @@ def write_scene(site: Union[str, Path], key: str, name: str, kind: str, full: Un
     root = Path(site) / "round2"
     final = root / scene
     for old in root.glob("scn_*.part"):                                # left behind by a program that was killed
-        if time.time() - old.stat().st_mtime > 3600:
-            shutil.rmtree(old, ignore_errors=True)
+        try:
+            if time.time() - old.stat().st_mtime > 3600:
+                shutil.rmtree(old, ignore_errors=True)
+        except OSError:                                                # another program has just finished it
+            pass
     out = root / f"{scene}.{secrets.token_hex(3)}.part"                # the finished folder appears in one go
     out.mkdir(parents=True)
     now = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")

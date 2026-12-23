@@ -58,15 +58,9 @@ def fuse(session: Session, voxel: float, far: float = 5.0) -> LiveMap:
 def tiles(m: LiveMap, fit: sc.Fit, least: float) -> Shape:
     """Surface points of the map as tiles that fit together without gaps, moved into the room frame."""
     s = m.surface(least)
-    n, a = s.normal.astype(float), s.axis.astype(int)
-    rows = np.arange(len(n))
-    b, c = (a + 1) % 3, (a + 2) % 3
-    ua, va = np.zeros_like(n), np.zeros_like(n)
-    ua[rows, b] = va[rows, c] = m.voxel
-    ua[rows, a] = np.clip(-m.voxel * n[rows, b] / n[rows, a], -1.1 * m.voxel, 1.1 * m.voxel)
-    va[rows, a] = np.clip(-m.voxel * n[rows, c] / n[rows, a], -1.1 * m.voxel, 1.1 * m.voxel)
+    ua, va = s.sides(m.voxel)
     r = fit.matrix[:3, :3]
-    return Shape(s.xyz @ r.T + fit.matrix[:3, 3], n @ (r / fit.scale).T, ua @ r.T, va @ r.T)
+    return Shape(s.xyz @ r.T + fit.matrix[:3, 3], s.normal @ (r / fit.scale).T, ua @ r.T, va @ r.T)
 
 
 def without_crumbs(shape: Shape, voxel: float, least: float = 0.07) -> Shape:
@@ -421,11 +415,12 @@ def build(session: Session, site: Union[str, Path], name: Optional[str] = None, 
     # surface
     m = fuse(session, 0.05)
     s, least = m.surface(0.6), 0.6
-    fit = sc.solve(dict(xyz=s.xyz.astype(float), alpha=np.ones(len(s.xyz)), rgb=np.full((len(s.xyz), 3), 0.5)),
+    fit = sc.solve(dict(xyz=s.scattered(0.05), normal=s.normal.astype(float), alpha=np.ones(len(s.xyz)), rgb=np.full((len(s.xyz), 3), 0.5)),
                    size if in_metres(s.xyz, size) else None, up=np.array([0.0, 1, 0]), metres=True)
     room = [float(v) for v in fit.found]
     say("measured {:.2f} x {:.2f} x {:.2f} m".format(*room))
     stretch, note = to_tape(room, size)
+    note = " ".join(filter(None, [session.info.get("remark"), note, fit.note]))
     if lost > 1:
         note = f"{note} {lost:.0f} seconds of the recording show nothing that the rest shows, so they were left out.".strip()
     if note:
@@ -491,7 +486,7 @@ def build(session: Session, site: Union[str, Path], name: Optional[str] = None, 
             f"Only {100 * share:.0f} percent of the film could be used." if share < 0.7 else "",
             f"The sides differ by up to {max(map(abs, off)):.0f} percent from the sizes you gave, so distances may too." if size and max(map(abs, off)) > 3 and not note else ""]))
     out = sc.write_scene(site, sc.make_id(name, str(session.info.get("capture_id", session.folder.name))), name, kind, first,
-                         sc.Fit(np.eye(4), 1.0, fit.found, fit.floor_rms, fit.wrong, fit.note), fmap, lite=lite,
+                         fit._replace(matrix=np.eye(4), scale=1.0), fmap, lite=lite,
                          pois=names.as_places(things, marks), size_error_pct=max(map(abs, off)))
     report = dict(name=name, option=session.option, size_m=[round(v, 3) for v in final], measured_m=[round(v, 3) for v in room], note=note,
                   not_seen_m2=round(float(area[unseen & open_].sum()), 1),

@@ -34,6 +34,7 @@ MOST, MOST_LONG = 360, 900                # pictures at most, from a short and f
 LONG_FILM = 200.0                         # seconds
 MOST_DEPTH = 150                          # depth pictures
 SOURCES = 6                               # photos that each depth picture is made with
+FOOT = 0.3048
 HELD_AT = 1.45                            # usual height of a phone while filming, when nobody measured the room
 
 
@@ -203,6 +204,18 @@ def stand(points: np.ndarray, eyes: np.ndarray, size: Optional[Sequence[float]])
     return fit._replace(matrix=m, scale=s * fit.scale, found=s * np.array(fit.found))
 
 
+def to_scale(found: Sequence[float], seen: Sequence[bool], size: Sequence[float], eye: float) -> float:
+    """A film has no scale of its own. found: length, width and height as measured in a scale that is only about right. The factor
+    that makes most of the given sizes fit; if they contradict each other, the one that puts the camera at a normal height."""
+    given = [max(size[:2]), min(size[:2]), size[2]]
+    r = np.array([g / f for g, f, ok in zip(given, found, seen) if ok])
+    if not len(r):
+        return 1.0
+    groups = [r[np.abs(np.log(r / q)) < 0.05] for q in r]
+    best = max(groups, key=lambda g: (len(g), -abs(np.log(g.mean() * eye / HELD_AT))))
+    return float(best.mean())
+
+
 def moved(track: Track, m: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
     """Turns and positions of the cameras after a change of the world (turn, scale and shift in one matrix)."""
     s = float(np.cbrt(np.linalg.det(m[:3, :3])))
@@ -289,7 +302,13 @@ def to_capture(pics: Sequence[Picture], track: Track, folder: Path, name: str, s
     # first from the details, then again from the depth pictures
     up = np.eye(4)
     up[:3, :3] = upright(track)
-    fit = stand(track.points @ up[:3, :3].T, track.c[track.placed] @ up[:3, :3].T, size)
+    points, eyes, remark = track.points @ up[:3, :3].T, track.c[track.placed] @ up[:3, :3].T, ""
+    fit = stand(points, eyes, size)
+    eye = float(np.median(eyes @ fit.matrix[1, :3] + fit.matrix[1, 3]))
+    if size and eye > 2.9 and 0.9 < FOOT * eye < 2.2:                  # nobody films from the ceiling
+        size, remark = [round(FOOT * v, 3) for v in size], "The sizes you gave look like feet, so they were taken as feet."
+        log(remark)
+        fit = stand(points, eyes, size)
     m, room = fit.matrix @ up, [float(v) for v in fit.found]
     log("rough size {:.2f} x {:.2f} x {:.2f} m".format(*room))
     depth, views = measure(photos, track, m, room, log)
@@ -303,14 +322,19 @@ def to_capture(pics: Sequence[Picture], track: Track, folder: Path, name: str, s
         raise CaptureError("Too little of the room could be measured from this film")
     level = np.eye(4)
     level[:3, :3] = straighten(s.normal)
-    fit = stand(s.xyz @ level[:3, :3].T, c[track.placed] @ level[:3, :3].T, size)
+    fit = stand(s.scattered(0.05) @ level[:3, :3].T, c[track.placed] @ level[:3, :3].T, size)
     change = fit.matrix @ level
+    if size:                                                           # now measure it: a wrong size must not spoil the scale
+        xyz, turn = s.scattered(0.05) @ change[:3, :3].T + change[:3, 3], change[:3, :3] / np.cbrt(np.linalg.det(change[:3, :3]))
+        fit = sc.solve(dict(as_scan(xyz), normal=s.normal @ turn.T), up=np.array([0.0, 1, 0]), metres=True)
+        eye = float(np.median(c[track.placed] @ (fit.matrix @ change)[1, :3] + (fit.matrix @ change)[1, 3]))
+        change = np.diag([*[to_scale(fit.found, fit.seen, size, eye)] * 3, 1.0]) @ fit.matrix @ change
     grow = float(np.cbrt(np.linalg.det(change[:3, :3])))
     r, c = moved(track, change @ m)
     log("scale changed by {:+.1f} percent, turned by {:.1f} degrees".format(
         100 * (grow - 1), np.degrees(np.arccos(np.clip(level[1, 1], -1, 1)))))
 
-    writer = Writer(folder, "video", name, size, source, capture_id, solved=True, bend=round(track.bend, 5),
+    writer = Writer(folder, "video", name, size, source, capture_id, solved=True, bend=round(track.bend, 5), remark=remark,
                     film_seconds=round(pics[-1].t, 1), placed_share=round(float(track.placed.mean()), 3))
     h, w = read_picture(photos[0]).shape[:2]
     for i in np.nonzero(track.placed)[0].tolist():

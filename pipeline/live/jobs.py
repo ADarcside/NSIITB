@@ -89,8 +89,9 @@ def start(data: Path, site: Path, kind: str, name: str, **args: Any) -> str:
     write_whole(folder / "job.json", json.dumps(dict(id=job, kind=kind, name=name, state="waiting", text="Waiting", percent=0, started=now,
                                                      beat=now, site=str(site), data=str(data), args=args), ensure_ascii=False))
     with open(folder / "log.txt", "ab") as log:
+        # on its own, so that Ctrl+C in the window of the program does not stop it
         subprocess.Popen([sys.executable, "-m", "pipeline.live.jobs", str(folder)], cwd=ROOT, stdin=subprocess.DEVNULL, stdout=log,
-                         stderr=subprocess.STDOUT, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+                         stderr=subprocess.STDOUT, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0), start_new_session=sys.platform != "win32")
     return job
 
 

@@ -54,6 +54,16 @@ def clean_name(text: Any, most: int = 60) -> str:
     return re.sub(r"\s+", " ", re.sub(r"[\x00-\x1f<>\"\\/|?*:]", " ", str(text or ""))).strip()[:most] or "Room"
 
 
+def read_json(raw: bytes) -> Any:
+    """Json without numbers that are none (NaN, Infinity, 1e999): browsers cannot read those back."""
+    try:
+        v = json.loads(raw)
+        json.dumps(v, allow_nan=False)
+        return v
+    except (ValueError, RecursionError):
+        raise Bad(400, "bad json") from None
+
+
 def clean_size(v: Any) -> Optional[List[float]]:
     """[length, width, height] in metres, or None."""
     try:
@@ -135,6 +145,14 @@ class Program:
                 return
             self.phone = serve(PhoneSide, self, "0.0.0.0", port)
 
+    def closed(self, capture: str) -> bool:
+        """Was this recording finished before?"""
+        try:
+            return CAPTURE.fullmatch(capture) is not None and capture not in self.open and bool(
+                json.loads((self.data / "captures" / capture / "session.json").read_text(encoding="utf-8")).get("done"))
+        except (OSError, ValueError):
+            return False
+
     def writer(self, capture: str, name: str = "", size: Any = None) -> Writer:
         if not CAPTURE.fullmatch(capture):
             raise Bad(400, "bad recording number")
@@ -150,8 +168,8 @@ class Program:
         if body[:4] != b"NSP1" or len(body) < 8:
             raise Bad(400, "not a picture")
         n = struct.unpack("<I", body[4:8])[0]
+        v = read_json(body[8:8 + n])
         try:
-            v = json.loads(body[8:8 + n])
             a, b = int(v.get("jpg") or 0), int(v.get("png") or 0)
             jpg, png = body[8 + n:8 + n + a], body[8 + n + a:8 + n + a + b]
             pose = None if v.get("pose") is None else np.array(v["pose"], float).reshape(4, 4).T
@@ -161,8 +179,10 @@ class Program:
                 raise ValueError
             if (a and jpg[:2] != b"\xff\xd8") or (b and png[:8] != b"\x89PNG\r\n\x1a\n") or any(q and len(q) != 6 for q in (k, kd)):
                 raise ValueError
-        except (ValueError, KeyError, TypeError):
+        except (ValueError, KeyError, TypeError, AttributeError):
             raise Bad(400, "broken picture") from None
+        if self.closed(str(v.get("capture"))):                         # sent again after DONE, because the answer got lost
+            return dict(have=i, closed=True)
         w = self.writer(str(v.get("capture")), v.get("name", ""), v.get("size"))
         w.add(t, pose, jpg or None, k, png or None, kd, part, i)
         self.seen["at"] = time.time()
@@ -172,17 +192,21 @@ class Program:
         """The phone has sent everything: close the recording and build the room. joins: where the later parts of an interrupted
         recording begin, as well as the person could match it."""
         capture = str(v.get("capture"))
+        try:
+            want = [int(i) for i in v.get("pictures", [])][:100000]
+            marks = [dict(name=clean_name(m.get("name")), position=[float(x) for x in m["position"]][:3], source=str(m.get("source", "person"))[:20])
+                     for m in v.get("marks", [])[:200]]
+            joins = {str(int(k)): [float(x) for x in m] for k, m in dict(v.get("joins") or {}).items() if len(m) == 16}
+            seconds = float(v.get("seconds") or 0)
+        except (ValueError, KeyError, TypeError, AttributeError):
+            raise Bad(400, "broken list") from None
         w = self.writer(capture, v.get("name", ""), v.get("size"))
-        want = [int(i) for i in v.get("pictures", [])][:100000]
         missing = [i for i in want if i not in w.known]
         if missing:
             return dict(missing=missing[:500])
-        marks = [dict(name=clean_name(m.get("name")), position=[float(x) for x in m["position"]][:3], source=str(m.get("source", "person"))[:20])
-                 for m in v.get("marks", [])[:200]]
         write_whole(w.folder / "marks.json", json.dumps(marks, ensure_ascii=False))
-        joins = {str(int(k)): [float(x) for x in m] for k, m in dict(v.get("joins") or {}).items() if len(m) == 16}
         w.info.update(name=clean_name(v.get("name")), size_m=clean_size(v.get("size")), joins=joins)
-        w.close(seconds=float(v.get("seconds") or 0))
+        w.close(seconds=seconds)
         with self.lock:
             self.open.pop(capture, None)
         for job in jobs.read(self.data):
@@ -212,7 +236,7 @@ def qr(text: str) -> bytes:
 class Side(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
     program: Program
-    timeout = 60
+    timeout = 30                                                       # seconds without a byte
 
     def log_message(self, *a: Any) -> None:                            # without a console the standard one would fail
         pass
@@ -235,7 +259,10 @@ class Side(BaseHTTPRequestHandler):
 
     def file(self, root: Path, rel: str, inject: bytes = b"") -> None:
         """A file below root; never anything else."""
-        path = (root / urllib.parse.unquote(rel).lstrip("/")).resolve()
+        rel = urllib.parse.unquote(rel)
+        if "\0" in rel:
+            raise Bad(404, "not found")
+        path = (root / rel.lstrip("/")).resolve()
         root = root.resolve()
         if path != root and root not in path.parents:
             raise Bad(404, "not found")
@@ -282,24 +309,21 @@ class Side(BaseHTTPRequestHandler):
             raise Bad(507, "not enough free space on this laptop")
         out = self.program.data / "files" / f"{time.strftime('%Y%m%d-%H%M%S')}_{name}"
         part, left = out.with_name(out.name + ".part"), n
-        with open(part, "wb") as f:
-            while left:
-                block = self.rfile.read(min(left, 1 << 20))
-                if not block:
-                    break
-                f.write(block)
-                left -= len(block)
-        if left:
+        try:
+            with open(part, "wb") as f:
+                while left:
+                    block = self.rfile.read(min(left, 1 << 20))
+                    if not block:
+                        raise Bad(400, "the upload was cut off")
+                    f.write(block)
+                    left -= len(block)
+            part.replace(out)
+        finally:                                                       # also when the connection broke
             part.unlink(missing_ok=True)
-            raise Bad(400, "the upload was cut off")
-        part.replace(out)
         return dict(file=out.name)
 
     def json(self) -> Dict[str, Any]:
-        try:
-            v = json.loads(self.body() or b"{}")
-        except ValueError:
-            raise Bad(400, "bad json") from None
+        v = read_json(self.body() or b"{}")
         if not isinstance(v, dict):
             raise Bad(400, "bad json")
         return v
@@ -468,14 +492,38 @@ class PhoneSide(Side):
         if path == "/done":
             return self.answer(p.done(self.json()))
         if path == "/video":                                           # a film for one room: work on it at once
+            size = clean_size(re.split(r"[x\s]+", q["size"].strip().replace(",", "."))) if q.get("size") else None
+            if q.get("size") and not size:
+                self.close_connection = True
+                raise Bad(400, "length, width and height have to be metres from 1 to 200, like 6.2x3.9x2.8")
             got = self.upload(q)
-            size = clean_size([float(v) for v in re.findall(r"\d+(?:\.\d+)?", q.get("size", ""))])
             return self.answer(dict(job=jobs.start(p.data, p.site, "video", clean_name(q.get("room")), file=str(p.data / "files" / got["file"]), size=size)))
         raise Bad(404, "not found")
 
 
 class Server(ThreadingHTTPServer):
     daemon_threads = True
+    MOST = 96                                                          # connections at once; a phone needs about six
+
+    def __init__(self, *a: Any) -> None:
+        self.places = threading.BoundedSemaphore(self.MOST)
+        super().__init__(*a)
+
+    def process_request(self, request: Any, client_address: Any) -> None:
+        if not self.places.acquire(blocking=False):                    # somebody opens connections without end
+            return self.shutdown_request(request)
+        try:
+            super().process_request(request, client_address)
+        except BaseException:
+            self.places.release()
+            raise
+
+    def process_request_thread(self, request: Any, client_address: Any) -> None:
+        try:
+            super().process_request_thread(request, client_address)
+        finally:
+            self.places.release()
+
     allow_reuse_address = sys.platform != "win32"                      # on Windows two programs could otherwise share the port
 
 

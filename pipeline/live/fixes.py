@@ -307,6 +307,11 @@ def replay(scene: Path, actions: Sequence[Dict[str, Any]]) -> List[str]:
             for key in ("x", "z", "length", "width"):
                 t[key] = float(t[key])
             to = dict(t, **(act.get("to") or {}))
+            numbers = [float(q[key]) for q in (t, to) for key in ("x", "z", "length", "width", "turn", "y0", "y1", "lift") if q.get(key) is not None]
+            if not np.isfinite(numbers).all() or min(t["length"], t["width"], float(to["length"]), float(to["width"])) <= 0.01:
+                raise FixError("the sizes have to be more than nothing")
+            if not -0.5 <= float(to.get("lift") or 0) <= size[2] or float(to.get("y1") or 1) <= float(to.get("y0") or 0):
+                raise FixError("that height does not fit into the room")
             if do != "remove" and (abs(to["x"]) > size[0] / 2 + 0.3 or abs(to["z"]) > size[1] / 2 + 0.3):
                 raise FixError("that place is outside the room")
             for f, c in clouds.items():
@@ -489,11 +494,21 @@ def things(scene: Path) -> Dict[str, Any]:
 
 def save_steps(scene: Path, actions: Sequence[Dict[str, Any]]) -> List[str]:
     actions = [a for a in actions if isinstance(a, dict)][:500]
-    failed = replay(scene, actions)
-    tmp = scene / "fixes.json.part"
-    tmp.write_text(json.dumps(dict(schema_version=1, scene_id=scene.name, actions=actions), indent=1, ensure_ascii=False), encoding="utf-8")
-    sc.move_over(tmp, scene / "fixes.json")
+    with sc.only_one(scene):                                           # two open Fix pages, or a script beside one
+        failed = replay(scene, actions)
+        tmp = scene / "fixes.json.part"
+        tmp.write_text(json.dumps(dict(schema_version=1, scene_id=scene.name, actions=actions), indent=1, ensure_ascii=False), encoding="utf-8")
+        sc.move_over(tmp, scene / "fixes.json")
     return failed
+
+
+def walkable(scene: Path) -> float:
+    """Square metres of floor that can be walked on."""
+    try:
+        g = json.loads((scene / "grid.json").read_text(encoding="utf-8"))
+        return float(gr.decode_free_bits(g["free_bits_b64"], g["width"], g["height"]).sum() * g["cell_m"] ** 2)
+    except (OSError, ValueError, KeyError):
+        return 0.0
 
 
 def rename(scene: Path, old: str, new: str) -> None:
@@ -501,6 +516,8 @@ def rename(scene: Path, old: str, new: str) -> None:
     new = new.strip()[:60]
     if not new:
         raise FixError("a name is needed")
+    if any(t["name"].rstrip("?").lower() == new.rstrip("?").lower() != old.rstrip("?").lower() for t in things(scene)["things"]):
+        raise FixError(f"There is already something called {new}")
     for folder in (scene, scene / "original"):
         for file, key in (("pois.json", "pois"), ("build.json", "things")):
             path = folder / file
@@ -532,7 +549,10 @@ def rename(scene: Path, old: str, new: str) -> None:
 def from_page(scene: Path, what: str, body: Dict[str, Any], site: Path) -> Dict[str, Any]:
     try:
         if what == "fixes":
-            return dict(failed=save_steps(scene, body.get("actions", [])))
+            if not isinstance(body.get("actions"), list):
+                raise FixError("no steps were sent")
+            before = walkable(scene)
+            return dict(failed=save_steps(scene, body["actions"]), floor=[round(before, 1), round(walkable(scene), 1)])
         if what == "name":
             rename(scene, str(body.get("old", "")), str(body.get("new", "")))
             return dict(ok=True)

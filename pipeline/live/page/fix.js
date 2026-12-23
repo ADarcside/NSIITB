@@ -133,8 +133,10 @@ async function save() {
   draw();
   try {
     const clean = steps.map(({ id, ...s }) => (s.do === 'box' ? { ...s, to: { x: s.to.x, z: s.to.z, length: s.to.length, width: s.to.width, turn: s.to.turn || 0, y0: s.to.y0, y1: s.to.y1, name: s.name } } : s));
-    failed = (await post(`${base}fixes`, { actions: clean })).failed || [];
+    const { failed: bad, floor } = await post(`${base}fixes`, { actions: clean });
+    failed = bad || [];
     note = failed.length ? '' : 'Saved.';
+    if (floor && floor[1] < 0.75 * floor[0]) note += ` This closes a way: ${floor[0].toFixed(1)} m² of floor could be reached before, now ${floor[1].toFixed(1)} m².`;
   } catch (e) { note = e.message; }
   busy = false;
   on = null;
