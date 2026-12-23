@@ -37,7 +37,9 @@ Choose the file and give the size of the room. A camera alone cannot tell metres
 - **Measured room:** camera path, lens and depth are found from the pictures alone. It takes the place of the sketch under the same address.
 - If the film does not allow it, the sketch stays and the page says why.
 
-Best films: walk while filming, turn slowly, keep the lights on.
+Best films: walk while filming, turn slowly (a quarter turn in about four seconds), switch all lights on. Smear from fast turning is what makes a room look soft, more than anything else. If the camera app has a shutter setting, 1/120 s or faster.
+
+The sizes only set the scale. If one of them does not fit the film, the room says so ("Check the length") and the measured value is used. Sizes in feet are recognised by the height of the camera.
 
 ## Drone (simulation)
 
@@ -57,6 +59,16 @@ r.remove("Box 1")
 r.save()
 ```
 
+## Best picture on the lab PC
+
+A computer with an NVIDIA card and Nerfstudio 1.1.5 can train the picture of a room that was already recorded. It needs no COLMAP, because positions, lens and size are known, and it starts from the finished surface.
+
+```
+python -m pipeline.live.gpu <capture folder> --site ../namma-space
+```
+
+Floor map, names and NOT SEEN signs stay as they are. **We have not run this step on a card yet**; the parts before and after the training are tested with a stand-in.
+
 ## What it never does
 
 - It does not invent walls. What nobody filmed is grey with orange stripes and says **NOT SEEN**.
@@ -74,7 +86,8 @@ r.save()
 | Room: walls, colours, floor map | `scene.py`, `paint.py`, `pipeline/scan.py` |
 | Sharper picture: splats compared with the photos, most work on small details (prints, bars, things, edges) | `polish.py`, `details.py` |
 | Names by shape | `names.py` |
+| Training on a graphics card (optional) | `gpu.py` |
 | Drone: where to go, rules, simulation | `explore.py`, `mission.py`, `simdrone.py`, `flight.py` |
 | Program, jobs, pages | `server.py`, `jobs.py`, `page/` |
 
-The laptop page answers only on the laptop itself. The phone side opens when **Phone** is pressed and only takes pictures from a phone that has the key from the code.
+The laptop page answers only on the laptop itself. The phone side opens when **Phone** is pressed and only takes pictures from a phone that has the key from the code. What goes through the Wi-Fi is not encrypted, so use the phone's own hotspot, not a public network.
