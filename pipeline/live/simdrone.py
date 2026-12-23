@@ -190,6 +190,10 @@ class SimDrone:
 
     # ---------- what its cameras see ----------
 
+    def close(self) -> None:
+        """After the landing: the room it flew in takes more than a gigabyte of memory."""
+        self.painter = self.rough = None
+
     def look(self, photo: bool = True) -> List[Look]:
         """Depth (and a photo) from the four cameras."""
         assert self.painter is not None, "made without pictures"

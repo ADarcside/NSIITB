@@ -122,6 +122,7 @@ class Flight:
         finally:
             self.writer.close()
             self.pool.shutdown(wait=False)
+            getattr(self.drone, "close", lambda: None)()
 
     def start(self) -> None:
         self.thread = threading.Thread(target=self.run, daemon=True)
