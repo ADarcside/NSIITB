@@ -426,7 +426,7 @@ def build(session: Session, site: Union[str, Path], name: Optional[str] = None, 
     if note:
         say(note)
     stretch = stretch[[0, 2, 1]]                                       # length, width, height to x, y, z
-    voxel = next((v for v in (0.025, 0.035, 0.05, 0.07) if len(s.xyz) * (0.05 / v) ** 2 < 1.6e6), 0.07)
+    voxel = next((v for v in (0.025, 0.035, 0.05, 0.07) if len(s.xyz) * (0.05 / v) ** 2 < 4.5e5), 0.07)
     if voxel != 0.05:
         m = fuse(session, voxel)
     shape, on = flatten(without_crumbs(tiles(m, fit, least), voxel), room)
@@ -467,7 +467,10 @@ def build(session: Session, site: Union[str, Path], name: Optional[str] = None, 
     while len(full["xyz"]) > budget and limit < 60:
         limit *= 1.25
         full = to_splats(real, colour[~unseen], limit)
-    signs = to_splats(Shape(*(v[unseen] for v in whole)), colour[unseen], limit)
+    signs, rough = to_splats(Shape(*(v[unseen] for v in whole)), colour[unseen], limit), limit
+    while len(signs["xyz"]) > 0.22 * budget and rough < 200:           # the signs do not have to be pretty
+        rough *= 1.4
+        signs = to_splats(Shape(*(v[unseen] for v in whole)), colour[unseen], rough)
     lite = splats_in_room(to_splats(whole, colour, 1e9), stretch)
     final = [float(a * b) for a, b in zip(room, stretch[[0, 2, 1]])]
     first = splats_in_room(together(full, signs), stretch)
