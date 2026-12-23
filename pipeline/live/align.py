@@ -1,0 +1,481 @@
+"""
+Namma Space: puts the pictures of a recording exactly in place.
+
+A phone drifts by centimetres while you walk, and its depth is a few percent off. Both show as double edges. Here the photos
+correct that: the same details are found in many photos, and all camera positions and detail positions are solved together
+(bundle adjustment), held by what the phone does well: its steps from one photo to the next, and which way is down.
+The detail positions then correct the depth pictures. Runs on the processor only; no COLMAP.
+Also joins the parts of a recording that was interrupted (each part starts from its own origin).
+"""
+
+from __future__ import annotations
+
+import os
+from concurrent.futures import ThreadPoolExecutor
+from typing import Callable, Dict, List, NamedTuple, Optional, Sequence, Tuple
+
+import cv2
+import numba as nb
+import numpy as np
+
+from pipeline.live.session import Frame
+
+LONG = 720                                # photos are searched at this size (long side)
+PER_PHOTO = 1100                          # details kept per photo
+Log = Callable[[str], None]
+
+
+class Aligned(NamedTuple):
+    poses: np.ndarray                     # (n, 4, 4) camera to world for all frames given
+    stretch: np.ndarray                   # (n, 6) depth correction of each frame: factor = c0 + c1 x + c2 y + c3 xx + c4 xy + c5 yy
+    moved: float                          # median correction of the positions (m)
+    error_px: float                       # median error left in the photos
+    details: int                          # details used
+    ok: bool
+
+
+# ---------- finding the same details ----------
+
+def find_details(frame: Frame) -> Tuple[np.ndarray, np.ndarray, float]:
+    """Positions (full-size pixels), descriptors, and the scale the photo was searched at."""
+    grey = cv2.imread(str(frame.image), cv2.IMREAD_GRAYSCALE)
+    if grey is None:
+        return np.zeros((0, 2), np.float32), np.zeros((0, 128), np.float32), 1.0
+    s = min(1.0, LONG / max(grey.shape))
+    if s < 1:
+        grey = cv2.resize(grey, None, fx=s, fy=s, interpolation=cv2.INTER_AREA)
+    sift = cv2.SIFT_create(4 * PER_PHOTO, 3, 0.012, 12)
+    points = sift.detect(grey, None)
+    if not points:
+        return np.zeros((0, 2), np.float32), np.zeros((0, 128), np.float32), s
+    # spread them over the photo: the strongest ones of each field
+    xy, power = np.array([p.pt for p in points]), np.array([p.response for p in points])
+    cell = (xy / np.array(grey.shape[::-1]) * [6, 8]).astype(int).clip(0, [5, 7]) @ [1, 6]
+    order = np.lexsort((-power, cell))
+    first = np.r_[0, np.nonzero(np.diff(cell[order]))[0] + 1]
+    rank = np.arange(len(order)) - np.repeat(first, np.diff(np.r_[first, len(order)]))
+    keep = order[np.argsort(rank, kind="stable")][:PER_PHOTO]
+    points, d = sift.compute(grey, [points[i] for i in keep])
+    d = np.sqrt(d / np.maximum(d.sum(1, keepdims=True), 1e-9)).astype(np.float32)                        # RootSIFT
+    return ((np.array([p.pt for p in points], np.float32) + 0.5) / s).reshape(-1, 2), d, s
+
+
+def spots(frames: Sequence[Frame], poses: np.ndarray) -> np.ndarray:
+    """A few points in the room that each photo sees, from its depth: (n, 48, 3), nan if unknown."""
+    out = np.full((len(frames), 48, 3), np.nan)
+    for i, f in enumerate(frames):
+        d = f.read_depth()
+        if d is None:
+            continue
+        h, w = d.shape
+        r, c = (v.ravel() for v in np.meshgrid(((np.arange(8) + 0.5) / 8 * h).astype(int), ((np.arange(6) + 0.5) / 6 * w).astype(int), indexing="ij"))
+        z = d[r, c]
+        p = np.stack([(c + 0.5 - f.kd[2]) / f.kd[0] * z, -(r + 0.5 - f.kd[3]) / f.kd[1] * z, -z], 1)
+        p[z <= 0] = np.nan
+        out[i] = p @ poses[i, :3, :3].T + poses[i, :3, 3]
+    return out
+
+
+def pairs_to_compare(frames: Sequence[Frame], poses: np.ndarray, others: int = 9) -> List[Tuple[int, int]]:
+    """Photos that should show the same place: neighbours in time, and later returns to the same place."""
+    n, p, out = len(frames), spots(frames, poses), set()
+    k = np.array([f.k for f in frames])
+    look = -poses[:, :3, 2]
+    part = np.array([f.part for f in frames])
+    for i in range(n):
+        q = p[i][np.isfinite(p[i, :, 0])]
+        if len(q) >= 8:
+            v = np.einsum("nji,nmj->nmi", poses[:, :3, :3], q[None] - poses[:, None, :3, 3])
+            z = -v[..., 2]
+            with np.errstate(divide="ignore", invalid="ignore"):
+                a, b = v[..., 0] / z * k[:, None, 0] / k[:, None, 4], v[..., 1] / z * k[:, None, 1] / k[:, None, 5]
+            share = ((z > 0.2) & (np.abs(a) < 0.55) & (np.abs(b) < 0.55)).mean(1)
+            share = np.where((look @ look[i] > 0.6) & (part == part[i]), share, 0)
+        else:
+            share = np.zeros(n)
+        for j in (i + 1, i + 2, i + 4):
+            if j < n and part[j] == part[i] and (share[j] > 0.15 or j == i + 1):
+                out.add((i, j))
+        taken: List[int] = []
+        for j in np.argsort(-share):
+            if share[j] < 0.4 or len(taken) >= others:
+                break
+            if abs(j - i) > 6 and all(abs(j - t) > 5 for t in taken):
+                taken.append(int(j))
+                out.add((min(i, int(j)), max(i, int(j))))
+    return sorted(out)
+
+
+def compare(a: Tuple[np.ndarray, np.ndarray, float], b: Tuple[np.ndarray, np.ndarray, float], ka: np.ndarray, kb: np.ndarray,
+            least: int = 15) -> Optional[np.ndarray]:
+    """Details that are the same in both photos, checked against the geometry of two views: rows of (index a, index b)."""
+    if len(a[0]) < least or len(b[0]) < least:
+        return None
+    s = a[1] @ b[1].T
+    j = s.argmax(1)
+    rows = np.arange(len(j))
+    best = s[rows, j].copy()
+    s[rows, j] = -1
+    second = s.max(1)
+    s[rows, j] = best
+    good = (2 - 2 * best < 0.64 * (2 - 2 * second)) & (s.argmax(0)[j] == rows)
+    i, j = rows[good], j[good]
+    if len(i) < least:
+        return None
+    pa, pb = (a[0][i] - ka[2:4]) / ka[:2], (b[0][j] - kb[2:4]) / kb[:2]
+    try:
+        e, ok = cv2.findEssentialMat(pa.astype(np.float64), pb.astype(np.float64), np.eye(3), cv2.RANSAC, 0.999,
+                                     1.6 / (0.5 * (ka[0] + kb[0])), maxIters=400)
+    except cv2.error:
+        return None
+    if e is None or ok is None or int(ok.sum()) < max(least, 0.35 * len(i)):
+        return None
+    ok = ok.ravel() > 0
+    return np.stack([i[ok], j[ok]], 1)
+
+
+@nb.njit(cache=True)
+def _groups(a, b, n):
+    """Union of all matches: a group number for every detail."""
+    up = np.arange(n)
+    for q in range(len(a)):
+        x, y = a[q], b[q]
+        while up[x] != x:
+            up[x] = up[up[x]]
+            x = up[x]
+        while up[y] != y:
+            up[y] = up[up[y]]
+            y = up[y]
+        if x != y:
+            up[max(x, y)] = min(x, y)
+    for x in range(n):
+        while up[x] != up[up[x]]:
+            up[x] = up[up[x]]
+    return up
+
+
+# ---------- solving for all positions together ----------
+
+@nb.njit(cache=True, fastmath=True)
+def _turn(w):
+    """Small rotation vector to matrix."""
+    t = np.sqrt((w * w).sum())
+    k = np.array([[0.0, -w[2], w[1]], [w[2], 0.0, -w[0]], [-w[1], w[0], 0.0]])
+    if t < 1e-9:
+        return np.eye(3) + k
+    return np.eye(3) + np.sin(t) / t * k + (1 - np.cos(t)) / (t * t) * (k @ k)
+
+
+@nb.njit(cache=True, fastmath=True)
+def _build(r, c, x, start, cam, uv, z, f, soft, depth_sd, s, g, hinv, bp, w_all):
+    """Normal equations with the points taken out (Schur complement). Camera frame: x right, y down, z forward.
+    r (n,3,3) world to camera, c (n,3) camera centres, x (m,3) points; returns the robust cost."""
+    cost, jc, jp, e = 0.0, np.zeros((3, 6)), np.zeros((3, 3)), np.zeros(3)
+    for p in range(len(x)):
+        h, b = np.zeros((3, 3)), np.zeros(3)
+        a0, a1 = start[p], start[p + 1]
+        for o in range(a0, a1):
+            i = cam[o]
+            dx, dy, dz = x[p, 0] - c[i, 0], x[p, 1] - c[i, 1], x[p, 2] - c[i, 2]
+            q0 = r[i, 0, 0] * dx + r[i, 0, 1] * dy + r[i, 0, 2] * dz
+            q1 = r[i, 1, 0] * dx + r[i, 1, 1] * dy + r[i, 1, 2] * dz
+            q2 = r[i, 2, 0] * dx + r[i, 2, 1] * dy + r[i, 2, 2] * dz
+            w_all[o] = 0
+            if q2 < 0.1:
+                continue
+            fz = f[i] / q2
+            e[0], e[1] = q0 * fz - uv[o, 0], q1 * fz - uv[o, 1]
+            far2 = (e[0] ** 2 + e[1] ** 2) / (soft * soft)
+            wt = 1.0 / (1.0 + far2)                                    # Cauchy: wrong matches lose their say
+            cost += soft * soft * np.log(1 + far2)
+            # d(pixel)/d(point in camera)
+            j00, j02, j11, j12 = fz, -q0 * fz / q2, fz, -q1 * fz / q2
+            for k in range(3):
+                jp[0, k] = j00 * r[i, 0, k] + j02 * r[i, 2, k]
+                jp[1, k] = j11 * r[i, 1, k] + j12 * r[i, 2, k]
+                jp[2, k] = 0.0
+            # turning the camera by a small w (R becomes exp(w) R) moves the point q by w x q; moving it by t moves it by -R t
+            jc[0, 0], jc[0, 1], jc[0, 2] = j02 * q1, j00 * q2 - j02 * q0, -j00 * q1
+            jc[1, 0], jc[1, 1], jc[1, 2] = -j11 * q2 + j12 * q1, -j12 * q0, j11 * q0
+            for k in range(3):
+                jc[0, 3 + k], jc[1, 3 + k] = -jp[0, k], -jp[1, k]
+            m = 2
+            if z[o] > 0:                                               # the phone's own depth, trusted a little
+                sd = depth_sd * z[o]
+                e2 = (q2 - z[o]) / sd
+                wd = 1.0 / (1.0 + e2 * e2 / 4)
+                cost += 4 * np.log(1 + e2 * e2 / 4)
+                k2 = np.sqrt(wd / wt) / sd
+                e[2] = e2 * np.sqrt(wd / wt)
+                for k in range(3):
+                    jp[2, k] = r[i, 2, k] * k2
+                jc[2, 0], jc[2, 1], jc[2, 2] = q1 * k2, -q0 * k2, 0.0
+                for k in range(3):
+                    jc[2, 3 + k] = -jp[2, k]
+                m = 3
+            w_all[o] = wt
+            for u in range(3):
+                for v in range(3):
+                    t = 0.0
+                    for k in range(m):
+                        t += jp[k, u] * jp[k, v]
+                    h[u, v] += wt * t
+                t = 0.0
+                for k in range(m):
+                    t += jp[k, u] * e[k]
+                b[u] += wt * t
+            for u in range(6):
+                t = 0.0
+                for k in range(m):
+                    t += jc[k, u] * e[k]
+                g[6 * i + u] += wt * t
+                for v in range(6):
+                    t = 0.0
+                    for k in range(m):
+                        t += jc[k, u] * jc[k, v]
+                    s[6 * i + u, 6 * i + v] += wt * t
+                for v in range(3):
+                    t = 0.0
+                    for k in range(m):
+                        t += jc[k, u] * jp[k, v]
+                    hinv[o, u, v] = wt * t                             # camera-point block, one per observation
+        for k in range(3):
+            h[k, k] += 1e-3 + 1e-4 * h[k, k]
+        hi = np.linalg.inv(h)
+        bp[p, :3] = hi @ b
+        for o in range(a0, a1):
+            if w_all[o] == 0:
+                continue
+            i = cam[o]
+            wh = hinv[o] @ hi
+            for u in range(6):
+                t = 0.0
+                for k in range(3):
+                    t += wh[u, k] * b[k]
+                g[6 * i + u] -= t
+            for q in range(a0, a1):
+                if w_all[q] == 0:
+                    continue
+                j = cam[q]
+                for u in range(6):
+                    for v in range(6):
+                        s[6 * i + u, 6 * j + v] -= wh[u, 0] * hinv[q, v, 0] + wh[u, 1] * hinv[q, v, 1] + wh[u, 2] * hinv[q, v, 2]
+        # kept for the points: hi and h_cp are combined after the cameras are solved
+        for u in range(3):
+            for v in range(3):
+                bp[p, 3 + 3 * u + v] = hi[u, v]
+    return cost
+
+
+@nb.njit(cache=True, fastmath=True)
+def _points(start, cam, hcp, bp, w_all, step, x):
+    """Moves the points after the cameras have moved."""
+    for p in range(len(x)):
+        t = np.zeros(3)
+        for o in range(start[p], start[p + 1]):
+            if w_all[o] > 0:
+                for v in range(3):
+                    for u in range(6):
+                        t[v] += hcp[o, u, v] * step[6 * cam[o] + u]
+        for u in range(3):
+            d = -bp[p, u]
+            for v in range(3):
+                d -= bp[p, 3 + 3 * u + v] * t[v]
+            x[p, u] += min(0.5, max(-0.5, d))
+
+
+def _log(r: np.ndarray) -> np.ndarray:
+    """Rotation matrices (n, 3, 3) to vectors."""
+    from scipy.spatial.transform import Rotation
+    return Rotation.from_matrix(r).as_rotvec()
+
+
+def adjust(r: np.ndarray, c: np.ndarray, x: np.ndarray, start: np.ndarray, cam: np.ndarray, uv: np.ndarray, z: np.ndarray,
+           f: np.ndarray, steps: np.ndarray, down: np.ndarray, rounds: Sequence[float] = (24, 24, 12, 12, 6, 6, 3, 3, 2, 2, 2, 2)
+           ) -> Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """Bundle adjustment. steps: rows (i, j) of photos that follow each other in the same part; down (n, 3): gravity as each
+    camera measured it. Returns turns, centres, points and the weight that every observation kept."""
+    n = len(r)
+    r, c, x = r.copy(), c.copy(), x.copy()
+    i, j = steps[:, 0], steps[:, 1]
+    rel_r = np.einsum("nij,nkj->nik", r[j], r[i])                      # measured: camera i to camera j
+    rel_t = np.einsum("nij,nj->ni", r[i], c[j] - c[i])
+    dist = np.linalg.norm(rel_t, axis=1)
+    wt_t, wt_r = 1 / (0.006 + 0.012 * dist) ** 2, 1 / np.radians(0.25) ** 2
+    hcp, bp, w_all = np.zeros((len(cam), 6, 3)), np.zeros((len(x), 12)), np.zeros(len(cam))
+    eye = np.eye(3)
+    for soft in rounds:
+        s, g = np.zeros((6 * n, 6 * n)), np.zeros(6 * n)
+        _build(r, c, x, start, cam, uv, z, f, float(soft), 0.06, s, g, hcp, bp, w_all)
+        # steps between photos: turn error seen from camera j, move error seen from camera i
+        now_r = np.einsum("nij,nkj->nik", r[j], r[i])
+        er = _log(np.einsum("nij,nkj->nik", now_r, rel_r))
+        et = np.einsum("nij,nj->ni", r[i], c[j] - c[i]) - rel_t
+        for q in range(len(i)):
+            a, b = 6 * i[q], 6 * j[q]
+            # turning camera by w: R -> exp(w) R
+            ja, jb = -now_r[q], eye
+            for (u, ju), (v, jv) in (((a, ja), (a, ja)), ((a, ja), (b, jb)), ((b, jb), (a, ja)), ((b, jb), (b, jb))):
+                s[u:u + 3, v:v + 3] += wt_r * ju.T @ jv
+            g[a:a + 3] += wt_r * ja.T @ er[q]
+            g[b:b + 3] += wt_r * er[q]
+            v_ = et[q] + rel_t[q]
+            skew = np.array([[0, -v_[2], v_[1]], [v_[2], 0, -v_[0]], [-v_[1], v_[0], 0]])
+            jt = np.zeros((3, 12))
+            jt[:, 0:3], jt[:, 3:6], jt[:, 9:12] = -skew, -r[i[q]], r[i[q]]
+            at = np.r_[a:a + 6, b:b + 6]
+            s[np.ix_(at, at)] += wt_t[q] * jt.T @ jt
+            g[at] += wt_t[q] * jt.T @ et[q]
+        # gravity: the phone knows which way is down to half a degree
+        d = np.einsum("nij,j->ni", r, np.array([0.0, -1, 0]))
+        wg = 1 / np.radians(0.5) ** 2
+        for q in range(n):
+            k = np.array([[0, -d[q, 2], d[q, 1]], [d[q, 2], 0, -d[q, 0]], [-d[q, 1], d[q, 0], 0]])
+            s[6 * q:6 * q + 3, 6 * q:6 * q + 3] += wg * k.T @ k
+            g[6 * q:6 * q + 3] += wg * -k.T @ (d[q] - down[q])
+        s[:6, :6] += np.eye(6) * 1e8                                   # the first photo stays where it is
+        s[np.arange(6 * n), np.arange(6 * n)] *= 1 + 1e-6
+        step = -np.linalg.solve(s, g)
+        step = np.clip(step, -0.35, 0.35)
+        _points(start, cam, hcp, bp, w_all, step, x)
+        for q in range(n):
+            r[q] = _turn(step[6 * q:6 * q + 3]) @ r[q]
+        c += step.reshape(n, 6)[:, 3:]
+    return r, c, x, w_all
+
+
+# ---------- correcting depth ----------
+
+def fit_stretch(ratio: np.ndarray, x: np.ndarray, y: np.ndarray, base: float) -> np.ndarray:
+    """Smooth factor over the picture from the details in it; stays near base where there are none."""
+    out = np.array([base, 0, 0, 0, 0, 0])
+    if len(ratio) < 12:
+        return out
+    a = np.stack([np.ones_like(x), x, y, x * x, x * y, y * y], 1)
+    w = np.ones(len(ratio))
+    prior = np.diag([6.0, 25, 25, 60, 60, 60])
+    for _ in range(6):
+        out = np.linalg.solve(a.T @ (a * w[:, None]) + prior, a.T @ (w * ratio) + prior @ [base, 0, 0, 0, 0, 0])
+        e = ratio - a @ out
+        w = 1 / (1 + (e / 0.03) ** 2)
+    return out
+
+
+# ---------- the whole step ----------
+
+def align(frames: Sequence[Frame], log: Log = lambda text: None) -> Aligned:
+    """Corrected camera positions and depth factors for all frames of a recording (with and without a photo)."""
+    all_poses = np.array([f.pose for f in frames])
+    same = Aligned(all_poses, np.tile([1.0, 0, 0, 0, 0, 0], (len(frames), 1)), 0.0, 0.0, 0, False)
+    photo = [i for i, f in enumerate(frames) if f.image]
+    if len(photo) < 6:
+        return same
+    fs, poses = [frames[i] for i in photo], all_poses[photo].copy()
+    workers = max(1, min(8, os.cpu_count() or 1))
+    threads = cv2.getNumThreads()
+    cv2.setNumThreads(1)
+    try:
+        with ThreadPoolExecutor(workers) as pool:
+            found = list(pool.map(find_details, fs))
+            pairs = pairs_to_compare(fs, poses)
+            hits = list(pool.map(lambda p: compare(found[p[0]], found[p[1]], fs[p[0]].k, fs[p[1]].k), pairs))
+    finally:
+        cv2.setNumThreads(threads)
+    first = np.r_[0, np.cumsum([len(d[0]) for d in found])]
+    got = [(p, h) for p, h in zip(pairs, hits) if h is not None]
+    log(f"{len(got)} of {len(pairs)} photo pairs match")
+    if len(got) < len(photo) // 2:
+        return same
+    a = np.concatenate([first[p[0]] + h[:, 0] for p, h in got])
+    b = np.concatenate([first[p[1]] + h[:, 1] for p, h in got])
+    group = _groups(a.astype(np.int64), b.astype(np.int64), int(first[-1]))
+    used = np.unique(np.r_[a, b])
+    cam = np.searchsorted(first, used, "right") - 1
+    order = np.lexsort((cam, group[used]))
+    used, cam, g = used[order], cam[order], group[used][order]
+    twice = np.zeros(len(g), bool)                                     # two details of one photo in one group: a mix-up
+    twice[1:] = (g[1:] == g[:-1]) & (cam[1:] == cam[:-1])
+    bad = np.unique(g[twice])
+    count = np.bincount(np.searchsorted(np.unique(g), g))
+    size = count[np.searchsorted(np.unique(g), g)]
+    keep = ~np.isin(g, bad) & (size >= 2)
+    used, cam, g = used[keep], cam[keep], g[keep]
+    if len(used) < 200:
+        return same
+    start = np.r_[np.nonzero(np.r_[True, np.diff(g) != 0])[0], len(g)]
+
+    k = np.array([f.k for f in fs])
+    where = np.concatenate([d[0] for d in found])[used]
+    f = 0.5 * (k[:, 0] + k[:, 1])
+    uv = (where - k[cam, 2:4]) / k[cam, :2] * f[cam, None]             # square pixels, centre at 0
+    z = np.zeros(len(used), np.float64)
+    depth = [d.read_depth() for d in fs]
+    for i, d in enumerate(depth):
+        on = np.nonzero(cam == i)[0]
+        if d is None or not len(on):
+            continue
+        kd = fs[i].kd
+        cc = np.floor(uv[on, 0] / f[i] * kd[0] + kd[2]).astype(int)
+        rr = np.floor(uv[on, 1] / f[i] * kd[1] + kd[3]).astype(int)
+        ok = (cc >= 1) & (rr >= 1) & (cc < d.shape[1] - 1) & (rr < d.shape[0] - 1)
+        v = np.zeros(len(on))
+        v[ok] = d[rr[ok], cc[ok]]
+        near = np.stack([d[rr[ok] + p, cc[ok] + q] for p, q in ((-1, 0), (1, 0), (0, -1), (0, 1))])
+        v[ok] *= (np.abs(near - v[ok]).max(0) < 0.06 * v[ok] + 0.02)   # not on a depth step
+        z[on] = v
+
+    r = np.einsum("nij->nji", poses[:, :3, :3] * [1, -1, -1])
+    c = poses[:, :3, 3].copy()
+    # first guess for each detail: the average of what the photos with depth say, else two metres ahead
+    guess = np.where(z > 0, z, 2.0)
+    ray = np.concatenate([uv / f[cam, None], np.ones((len(uv), 1))], 1) * guess[:, None]
+    world = np.einsum("nji,nj->ni", r[cam], ray) + c[cam]
+    w = np.where(z > 0, 1.0, 1e-3)
+    x = np.add.reduceat(world * w[:, None], start[:-1]) / np.add.reduceat(w, start[:-1])[:, None]
+
+    part = np.array([v.part for v in fs])
+    q = np.nonzero(part[1:] == part[:-1])[0]
+    steps = np.stack([q, q + 1], 1)
+    down = np.einsum("nij,j->ni", r, np.array([0.0, -1, 0]))
+    r2, c2, x2, kept = adjust(r, c, x, start, cam.astype(np.int64), uv.astype(np.float64), z, f, steps, down)
+
+    p = np.repeat(np.arange(len(x2)), np.diff(start))
+    v = np.einsum("nij,nj->ni", r2[cam], x2[p] - c2[cam])
+    e = np.linalg.norm(v[:, :2] / v[:, 2:] * f[cam, None] - uv, axis=1)
+    good = (e < 3) & (v[:, 2] > 0.1)
+    fixed = np.tile(np.eye(4), (len(fs), 1, 1))
+    fixed[:, :3, :3], fixed[:, :3, 3] = np.einsum("nji->nij", r2) * [1, -1, -1], c2
+
+    # depth: compare with the solved detail positions
+    ratio = np.where(good & (z > 0), v[:, 2] / np.maximum(z, 1e-6), np.nan)
+    ratio[~((ratio > 0.8) & (ratio < 1.25))] = np.nan
+    base = float(np.nanmedian(ratio)) if np.isfinite(ratio).any() else 1.0
+    stretch = np.zeros((len(fs), 6))
+    for i, fr in enumerate(fs):
+        on = np.nonzero((cam == i) & np.isfinite(ratio))[0]
+        kd = fr.kd if fr.kd is not None else [1, 1, 0, 0, 2, 2]
+        px = (uv[on, 0] / f[i] * kd[0] + kd[2]) / kd[4] * 2 - 1
+        py = (uv[on, 1] / f[i] * kd[1] + kd[3]) / kd[5] * 2 - 1
+        stretch[i] = fit_stretch(ratio[on], px, py, float(np.median(ratio[on])) if len(on) > 40 else base)
+
+    moved = float(np.median(np.linalg.norm(c2 - c, axis=1)))
+    log(f"{len(x2):,} details in {len(fs)} photos: positions moved by {100 * moved:.1f} cm, {np.median(e[good]):.1f} pixels left, "
+        f"depth was off by {100 * (1 / base - 1):+.1f} percent")
+    return Aligned(*spread(frames, photo, all_poses, fixed, stretch), moved, float(np.median(e[good])), len(x2), True)
+
+
+def spread(frames: Sequence[Frame], photo: Sequence[int], old: np.ndarray, new: np.ndarray, stretch: np.ndarray
+           ) -> Tuple[np.ndarray, np.ndarray]:
+    """Gives the frames between two photos the correction in between."""
+    from scipy.spatial.transform import Rotation, Slerp
+    n, at = len(frames), np.array(photo)
+    fix = np.einsum("nij,njk->nik", new, np.linalg.inv(old[at]))       # world to world, per photo
+    t = np.arange(n).clip(at[0], at[-1])
+    turn = Slerp(at, Rotation.from_matrix(fix[:, :3, :3]))(t).as_matrix()
+    # interpolate the position itself, not the shift of the far-away origin
+    out = np.tile(np.eye(4), (n, 1, 1))
+    out[:, :3, :3] = turn @ old[:, :3, :3]
+    shift = new[:, :3, 3] - old[at, :3, 3]
+    out[:, :3, 3] = old[:, :3, 3] + np.stack([np.interp(t, at, shift[:, k]) for k in range(3)], 1)
+    row = np.stack([np.interp(t, at, stretch[:, k]) for k in range(6)], 1)
+    return out, row

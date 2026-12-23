@@ -1,0 +1,431 @@
+"""
+Namma Space: from a finished recording to a walkable scene, in about a minute, without a GPU.
+
+    python -m pipeline.live.scene <capture folder> --site ../namma-space [--name "K-720"] [--size 6.21 3.93 2.82]
+
+  1. all depth pictures are fused into one clean surface (pipeline/live/livemap.py)
+  2. floor and walls are found; the room is levelled and, if its size is known, scaled to it (pipeline/scan.py)
+  3. walls, floor and ceiling that are nearly flat are made flat
+  4. what no picture shows is closed with grey tiles that carry orange stripes and the words NOT SEEN
+  5. everything else gets its colours from the best photos (pipeline/live/paint.py)
+  6. floor map, height layers, names and manifest are written; parts of the floor that were never seen are not walkable
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import sys
+import time
+from pathlib import Path
+from typing import Any, Callable, Dict, List, NamedTuple, Optional, Sequence, Tuple, Union
+
+import cv2
+import numpy as np
+
+from pipeline import scan as sc
+from pipeline.live import paint
+from pipeline.live.align import align
+from pipeline.live.livemap import B, SPAN, LiveMap
+from pipeline.live.session import CaptureError, Frame, Session
+
+PLAIN = np.array([176, 180, 184])         # colour of made-up walls
+STRIPE = np.array([232, 140, 40])
+Log = Callable[[str], None]
+
+
+class Shape(NamedTuple):
+    """Tiles of the surface in the room frame."""
+    xyz: np.ndarray
+    normal: np.ndarray
+    ua: np.ndarray                        # edge vectors of the tile
+    va: np.ndarray
+
+
+def fuse(session: Session, voxel: float, far: float = 5.0) -> LiveMap:
+    m = LiveMap(voxel, far=far, colour=False)
+    for f in session.with_depth():
+        d = f.read_depth()
+        if d is not None:
+            m.add(d, f.pose, f.kd)
+    if m.n == 0:
+        raise CaptureError("No depth pictures could be used, so nothing was measured")
+    return m
+
+
+def tiles(m: LiveMap, fit: sc.Fit, least: float) -> Shape:
+    """Surface points of the map as tiles that fit together without gaps, moved into the room frame."""
+    s = m.surface(least)
+    n, a = s.normal.astype(float), s.axis.astype(int)
+    rows = np.arange(len(n))
+    b, c = (a + 1) % 3, (a + 2) % 3
+    ua, va = np.zeros_like(n), np.zeros_like(n)
+    ua[rows, b] = va[rows, c] = m.voxel
+    ua[rows, a] = np.clip(-m.voxel * n[rows, b] / n[rows, a], -1.1 * m.voxel, 1.1 * m.voxel)
+    va[rows, a] = np.clip(-m.voxel * n[rows, c] / n[rows, a], -1.1 * m.voxel, 1.1 * m.voxel)
+    r = fit.matrix[:3, :3]
+    return Shape(s.xyz @ r.T + fit.matrix[:3, 3], n @ (r / fit.scale).T, ua @ r.T, va @ r.T)
+
+
+def flatten(shape: Shape, room: Sequence[float], reach: float = 0.06) -> Tuple[Shape, np.ndarray]:
+    """Puts tiles that lie close to a wall, the floor or the ceiling exactly on it. Also returns which plane each is on."""
+    xyz, normal, ua, va = (np.array(v) for v in shape)
+    on = np.full(len(xyz), -1)
+    for p, (axis, at, side) in enumerate(planes(room)):
+        near = (np.abs(xyz[:, axis] - at) < reach) & (normal[:, axis] * side > 0.75) & (on < 0)
+        xyz[near, axis] = at
+        for v in (ua, va):
+            v[near, axis] = 0
+        normal[near] = np.eye(3)[axis] * side
+        on[near] = p
+    return Shape(xyz, normal, ua, va), on
+
+
+def fill_gaps(shape: Shape, on: np.ndarray, room: Sequence[float], voxel: float) -> Tuple[Shape, np.ndarray]:
+    """Small holes in walls, floor and ceiling get tiles too, if the wall is there on all sides of them."""
+    parts, tags = [shape], [on]
+    for p, (axis, at, side) in enumerate(planes(room)):
+        b, c = [k for k in range(3) if k != axis]
+        q = shape.xyz[on == p]
+        if len(q) < 50:
+            continue
+        low = q[:, [b, c]].min(0)
+        i = np.floor((q[:, [b, c]] - low) / voxel + 0.5).astype(int)
+        pad = 4
+        have = np.zeros(i.max(0) + 2 * pad + 1, np.uint8)
+        have[i[:, 0] + pad, i[:, 1] + pad] = 1
+        closed = cv2.morphologyEx(have, cv2.MORPH_CLOSE, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (7, 7)))
+        i, j = np.nonzero((closed > 0) & (have == 0))
+        if len(i):
+            xyz, n, ua, va = (np.zeros((len(i), 3)) for _ in range(4))
+            xyz[:, axis], xyz[:, b], xyz[:, c] = at, low[0] + (i - pad) * voxel, low[1] + (j - pad) * voxel
+            n[:, axis], ua[:, b], va[:, c] = side, voxel, voxel
+            parts.append(Shape(xyz, n, ua, va))
+            tags.append(np.full(len(i), p))
+    return Shape(*(np.concatenate(v) for v in zip(*parts))), np.concatenate(tags)
+
+
+def planes(room: Sequence[float]) -> List[Tuple[int, float, int]]:
+    """Floor, ceiling and four walls: axis, position, side that faces into the room."""
+    l, w, h = room
+    return [(1, 0.0, 1), (1, h, -1), (0, -l / 2, 1), (0, l / 2, -1), (2, -w / 2, 1), (2, w / 2, -1)]
+
+
+def known(m: LiveMap, fit: sc.Fit, points: np.ndarray, least: float) -> Tuple[np.ndarray, np.ndarray]:
+    """For points in the room: is this place known at all, and is it free?"""
+    inv = np.linalg.inv(fit.matrix)
+    v = np.floor((points @ inv[:3, :3].T + inv[:3, 3]) / m.voxel).astype(np.int64)
+    block = (v >> 4) + np.array(SPAN) // 2
+    ok = ((block >= 0) & (block < SPAN)).all(1)
+    b = np.full(len(v), -1)
+    b[ok] = m.table[tuple(block[ok].T)]
+    i = ((v[:, 1] & 15) * B + (v[:, 2] & 15)) * B + (v[:, 0] & 15)
+    seen = np.zeros(len(v), bool)
+    free = np.zeros(len(v), bool)
+    got = b >= 0
+    seen[got] = m.weight[b[got], i[got]] >= least
+    free[got] = seen[got] & (m.tsdf[b[got], i[got]] > 0.3)
+    return seen, free
+
+
+def room_state(m: LiveMap, fit: sc.Fit, shape: Shape, room: Sequence[float], least: float, cell: float = 0.1
+               ) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """The room in 10 cm cubes: known, free, solid; index order x, y, z."""
+    l, w, h = room
+    n = [max(1, int(np.ceil(v / cell))) for v in (l, h, w)]
+    axes = [(np.arange(c) + 0.5) * v / c for c, v in zip(n, (l, h, w))]
+    x, y, z = np.meshgrid(axes[0] - l / 2, axes[1], axes[2] - w / 2, indexing="ij")
+    seen, free = known(m, fit, np.stack([x.ravel(), y.ravel(), z.ravel()], 1), least)
+    solid = np.zeros(n, bool)
+    at = np.floor((shape.xyz + [l / 2, 0, w / 2]) / [l, h, w] * n).astype(int)
+    at = np.clip(at, 0, np.array(n) - 1)
+    solid[tuple(at.T)] = True
+    return seen.reshape(n), free.reshape(n) & ~solid, solid
+
+
+def open_side(free: np.ndarray, solid: np.ndarray) -> np.ndarray:
+    """Every cube that is free, or unknown but not shut off by something solid: the room as far as it can go."""
+    from scipy.ndimage import binary_dilation, label
+    part, count = label(~binary_dilation(solid) | free)
+    keep = np.zeros(count + 1, bool)
+    keep[np.unique(part[free])] = True
+    keep[0] = False
+    return keep[part]
+
+
+def close_walls(shape: Shape, on: np.ndarray, room: Sequence[float], m: LiveMap, fit: sc.Fit, least: float,
+                state: Tuple[np.ndarray, np.ndarray, np.ndarray], step: float = 0.05) -> Shape:
+    """Tiles for the parts of walls, floor and ceiling where nothing was measured."""
+    seen, free, solid = state
+    reach = open_side(free, solid)
+    dims = np.array(free.shape)
+    size = np.array([room[0], room[2], room[1]])                       # x, y, z
+    low = np.array([-room[0] / 2, 0.0, -room[1] / 2])
+    out: List[Tuple[np.ndarray, ...]] = []
+    for p, (axis, at, side) in enumerate(planes(room)):
+        b, c = [k for k in range(3) if k != axis]
+        nb_, nc = max(1, int(round(size[b] / step))), max(1, int(round(size[c] / step)))
+        sb, sc_ = size[b] / nb_, size[c] / nc
+        have = np.zeros((nb_, nc), np.uint8)
+        near = np.abs(shape.xyz[:, axis] - at) < 0.12
+        q = shape.xyz[near]
+        i, j = ((q[:, b] - low[b]) / sb).astype(int), ((q[:, c] - low[c]) / sc_).astype(int)
+        ok = (i >= 0) & (j >= 0) & (i < nb_) & (j < nc)
+        have[i[ok], j[ok]] = 1
+        have = cv2.morphologyEx(have, cv2.MORPH_CLOSE, np.ones((3, 3), np.uint8))
+        i, j = np.nonzero(have == 0)
+        if not len(i):
+            continue
+        xyz = np.zeros((len(i), 3))
+        xyz[:, axis], xyz[:, b], xyz[:, c] = at, low[b] + (i + 0.5) * sb, low[c] + (j + 0.5) * sc_
+
+        def cube(depth: float) -> Tuple[np.ndarray, ...]:
+            r = np.array(xyz)
+            r[:, axis] += side * depth
+            return tuple(np.clip(np.floor((r - low) / size * dims).astype(int), 0, dims - 1).T)
+        inside = np.zeros(len(i), bool)
+        for d in (0.05, 0.15, 0.25, 0.4, 0.6, 0.8):                    # room, or furniture that stands against it
+            inside |= reach[cube(d)] | (solid[cube(d)] if d < 0.7 else False)
+        # an open doorway: free space goes on behind it and something was measured there
+        outward = np.zeros(len(i))
+        for d in (0.15, 0.3, 0.45, 0.6, 0.75):
+            r = np.array(xyz)
+            r[:, axis] -= side * d
+            outward += known(m, fit, r, least)[1]
+        use = inside & (outward < 4)
+        k = int(use.sum())
+        n, ua, va = np.zeros((k, 3)), np.zeros((k, 3)), np.zeros((k, 3))
+        n[:, axis], ua[:, b], va[:, c] = side, sb, sc_
+        out.append((xyz[use], n, ua, va))
+    if not out:
+        return Shape(*(np.zeros((0, 3)) for _ in range(4)))
+    return Shape(*(np.concatenate(v) for v in zip(*out)))
+
+
+def drop_specks(shape: Shape, on: np.ndarray, voxel: float, least: int = 60) -> np.ndarray:
+    """False for small loose pieces that hang in the air."""
+    from scipy.ndimage import label
+    v = np.floor(shape.xyz / voxel).astype(int)
+    v -= v.min(0)
+    grid = np.zeros(v.max(0) + 1, bool)
+    grid[tuple(v.T)] = True
+    part = label(grid, np.ones((3, 3, 3)))[0][tuple(v.T)]
+    return (np.bincount(part)[part] >= least) | (on >= 0)
+
+
+# ---------- colours ----------
+
+def views_in_room(session: Session, fit: sc.Fit, most: int = 400) -> Tuple[List[Frame], paint.Views, List[np.ndarray]]:
+    """The photos, their place in the room, and small copies of them. If there are too many, the sharpest stay."""
+    frames, small, grey = [], [], []
+    for f in session.with_image():
+        img = f.read_image()
+        if img is None:
+            continue
+        s = cv2.resize(img, None, fx=0.25, fy=0.25, interpolation=cv2.INTER_AREA)
+        g = cv2.cvtColor(cv2.resize(img, None, fx=0.5, fy=0.5, interpolation=cv2.INTER_AREA), cv2.COLOR_RGB2GRAY)
+        frames.append(f)
+        small.append(s)
+        grey.append(cv2.Laplacian(g, cv2.CV_32F).var() / (g.astype(np.float32).var() + 20.0))
+    if not frames:
+        raise CaptureError("The recording has no photos")
+    v = np.array(grey)
+    around = np.array([np.median(v[max(0, i - 6):i + 7]) for i in range(len(v))])
+    sharp = np.clip(v / np.maximum(around, 1e-9), 0.05, 1.0)
+    if len(frames) > most:                                             # the sharpest one of every few
+        groups = np.array_split(np.arange(len(frames)), most)
+        pick = [int(g[np.argmax(sharp[g])]) for g in groups]
+        frames, small, sharp = [frames[i] for i in pick], [small[i] for i in pick], sharp[pick]
+    r = fit.matrix[:3, :3] / fit.scale
+    w2c = []
+    for f in frames:
+        pose = np.eye(4)
+        pose[:3, :3], pose[:3, 3] = r @ f.pose[:3, :3], fit.matrix[:3, :3] @ f.pose[:3, 3] + fit.matrix[:3, 3]
+        w2c.append(paint.to_view(pose))
+    return frames, paint.Views(np.array(w2c), np.array([f.k for f in frames], float), sharp.astype(np.float32)), small
+
+
+def colour_tiles(shape: Shape, frames: List[Frame], views: paint.Views, small: List[np.ndarray]
+                 ) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """SUB x SUB colours for every tile, which tiles a photo shows at all, and the brightness factor of every photo."""
+    shrink = max(1.0, float(views.k[:, 4:].max()) / 256)
+    wide, tall = (int(np.ceil(v / shrink)) for v in views.k[:, 4:].max(0))
+    half = 0.5 * float(np.median(np.linalg.norm(shape.ua, axis=1)))
+    front = paint.nearest(shape.xyz, half, views.w2c, views.k, shrink, tall, wide)
+    best, score = paint.choose(shape.xyz, shape.normal, *views, front, shrink)
+    n = len(best)
+    # even out the brightness, on a share of the tiles and the small photos
+    rows = np.random.default_rng(0).permutation(n)[:40000]
+    look = np.zeros((len(rows), paint.KEEP, 3))
+    for f, img in enumerate(small):
+        q, j = np.nonzero(best[rows] == f)
+        if len(q):
+            p = np.c_[shape.xyz[rows[q]], np.ones(len(q))] @ views.w2c[f].T
+            u = (p[:, 0] / p[:, 2] * views.k[f, 0] + views.k[f, 2]) / views.k[f, 4] * img.shape[1] - 0.5
+            v = (p[:, 1] / p[:, 2] * views.k[f, 1] + views.k[f, 3]) / views.k[f, 5] * img.shape[0] - 0.5
+            look[q, j] = cv2.remap(img, u.astype(np.float32), v.astype(np.float32), cv2.INTER_LINEAR,
+                                   borderMode=cv2.BORDER_REPLICATE).reshape(-1, 3)
+    gain = paint.even_out(best[rows], look, len(frames))
+
+    colour, total = np.zeros((n, paint.SUB, paint.SUB, 3), np.float32), np.zeros(n, np.float32)
+    weight = (score / np.maximum(score[:, :1], 1e-9)) ** 6
+    for f, frame in enumerate(frames):
+        q, j = np.nonzero(best == f)
+        if len(q):
+            paint.sample(frame.read_image(), gain[f], views.w2c[f], views.k[f], shape.xyz, shape.ua, shape.va, q,
+                         weight[q, j].astype(np.float32), colour, total)
+    seen = total > 0
+    colour[seen] /= total[seen, None, None, None]
+    return colour, seen, gain
+
+
+def to_splats(shape: Shape, colour: np.ndarray, limit: float, spread: float = 0.62, thin: float = 0.003,
+              backing: bool = True) -> sc.Splats:
+    """Flat splats: small where a tile has detail, one per tile where it is plain."""
+    cut = paint.split(colour, limit)
+    i = cut[:, 0].astype(int)
+    centre = shape.xyz[i] + shape.ua[i] * cut[:, 1:2] + shape.va[i] * cut[:, 2:3]
+    part, rgb = cut[:, 3], cut[:, 4:7]
+    if backing:                                                        # one whole splat just behind a tile that was cut
+        j = np.unique(i[part < 1])
+        centre = np.concatenate([centre, shape.xyz[j] - 0.004 * shape.normal[j]])
+        rgb = np.concatenate([rgb, colour[j].mean((1, 2))])
+        part, i = np.concatenate([part, np.ones(len(j))]), np.concatenate([i, j])
+    ua, va, n = shape.ua[i], shape.va[i], shape.normal[i]
+    lu = np.linalg.norm(ua, axis=1)
+    x = ua / lu[:, None]
+    z = n - (n * x).sum(1, keepdims=True) * x
+    z /= np.linalg.norm(z, axis=1, keepdims=True)
+    y = np.cross(z, x)
+    lv = np.abs((va * y).sum(1))
+    f0 = (rgb / 255.0 - 0.5) / sc.C0
+    size = np.stack([lu * part * spread, lv * part * spread, np.full(len(i), thin)], 1)
+    return dict(xyz=centre, alpha=np.full(len(i), 0.97), f0=f0, rgb=np.clip(rgb / 255.0, 0, 1), size=size,
+                quat=quaternions(np.stack([x, y, z], 2)))
+
+
+def quaternions(r: np.ndarray) -> np.ndarray:
+    """(n, 3, 3) turns to (n, 4) x, y, z, w."""
+    from scipy.spatial.transform import Rotation
+    return Rotation.from_matrix(r).as_quat()
+
+
+def mark(shape: Shape) -> np.ndarray:
+    """Colours for places that nobody filmed: grey with orange stripes and the words NOT SEEN, upright on walls."""
+    px, (tall, wide) = 0.0125, (64, 128)                               # one print is 0.8 x 1.6 m
+    v, u = np.mgrid[0:tall, 0:wide]
+    print_ = np.where((((u + v) % 32) < 5)[..., None], STRIPE, PLAIN).astype(np.uint8)
+    cv2.rectangle(print_, (14, 22), (113, 43), PLAIN.tolist(), -1)
+    cv2.putText(print_, "NOT SEEN", (18, 38), cv2.FONT_HERSHEY_SIMPLEX, 0.62, (60, 62, 66), 2, cv2.LINE_AA)
+    f = (np.arange(paint.SUB) + 0.5) / paint.SUB - 0.5
+    p = (shape.xyz[:, None, None] + shape.ua[:, None, None] * f[None, :, None, None] + shape.va[:, None, None] * f[None, None, :, None])
+    n = shape.normal
+    right = np.where((np.abs(n[:, 1]) > 0.5)[:, None], [1.0, 0, 0], np.stack([n[:, 2], 0 * n[:, 1], -n[:, 0]], 1))
+    down = np.where((np.abs(n[:, 1]) > 0.5)[:, None], [0, 0, 1.0], [0, -1.0, 0])
+    along = np.einsum("nabk,nk->nab", p, right), np.einsum("nabk,nk->nab", p, down)
+    i = [np.floor(a / px).astype(int) for a in along]
+    return print_[i[1] % tall, i[0] % wide].astype(np.float32)
+
+
+# ---------- the whole way ----------
+
+def unknown_floor(m: LiveMap, fit: sc.Fit, room: Sequence[float], least: float, cell: float = 0.05) -> np.ndarray:
+    """Floor places (x, z) where nothing is known at body height."""
+    x = np.arange(-room[0] / 2 + cell / 2, room[0] / 2, cell)
+    z = np.arange(-room[1] / 2 + cell / 2, room[1] / 2, cell)
+    gx, gz = np.meshgrid(x, z, indexing="ij")
+    heights = (0.35, 0.6, 0.85, 1.1, 1.35)
+    share = sum(known(m, fit, np.stack([gx.ravel(), np.full(gx.size, y), gz.ravel()], 1), least)[0] for y in heights)
+    blind = (share < 2).reshape(gx.shape).astype(np.uint8)
+    blind = cv2.morphologyEx(blind, cv2.MORPH_OPEN, np.ones((3, 3), np.uint8)) > 0
+    return np.stack([gx[blind], gz[blind]], 1)
+
+
+def build(session: Session, site: Union[str, Path], name: Optional[str] = None, size: Optional[Sequence[float]] = None,
+          kind: str = "Room", budget: int = 1_200_000, exact: bool = True, log: Log = print,
+          keep_state: Optional[Dict[str, Any]] = None) -> Path:
+    t0 = time.time()
+    name, size = name or session.name, size or session.size
+
+    def say(text: str) -> None:
+        log(f"[{time.time() - t0:5.1f} s] {text}")
+
+    if exact:
+        placed = session.placed()
+        fixed = align(placed, say)
+        if fixed.ok:
+            session.frames = [f._replace(pose=p, stretch=c) for f, p, c in zip(placed, fixed.poses, fixed.stretch)]
+    coarse = fuse(session, 0.05)
+    s = coarse.surface(1.0)
+    fit = sc.solve(dict(xyz=s.xyz.astype(float), alpha=np.ones(len(s.xyz)), rgb=np.full((len(s.xyz), 3), 0.5)), size,
+                   up=np.array([0.0, 1, 0]))
+    room = [float(v) for v in (size if size and fit.wrong is None else fit.found)]
+    say("measured {:.2f} x {:.2f} x {:.2f} m".format(*fit.found))
+    volume = room[0] * room[1] * room[2]
+    voxel = 0.025 if volume < 160 else 0.035 if volume < 600 else 0.05
+    m = coarse if voxel == 0.05 else fuse(session, voxel / fit.scale)
+    del coarse
+    least = 1.0
+    shape, on = flatten(tiles(m, fit, least), room)
+    keep = drop_specks(shape, on, voxel)
+    inside = (np.abs(shape.xyz[:, 0]) < room[0] / 2 + 1.5) & (np.abs(shape.xyz[:, 2]) < room[1] / 2 + 1.5)
+    keep &= inside & (shape.xyz[:, 1] > -0.3) & (shape.xyz[:, 1] < room[2] + 0.3)
+    shape, on = fill_gaps(Shape(*(v[keep] for v in shape)), on[keep], room, voxel)
+    state = room_state(m, fit, shape, room, least)
+    extra = close_walls(shape, on, room, m, fit, least, state)
+    blind = unknown_floor(m, fit, room, least)
+    say(f"surface ready: {len(shape.xyz):,} tiles, {len(extra.xyz):,} more to close walls")
+
+    whole = Shape(*(np.concatenate([a, b]) for a, b in zip(shape, extra)))
+    made_up = np.arange(len(whole.xyz)) >= len(shape.xyz)
+    frames, views, small = views_in_room(session, fit)
+    colour, seen, gain = colour_tiles(whole, frames, views, small)
+    plain = ~seen & made_up
+    colour[plain] = mark(Shape(*(v[plain] for v in whole)))
+    bare = ~seen & ~made_up                                            # measured, but no photo shows it: colour of the nearest
+    if bare.any() and seen.any():
+        from scipy.spatial import cKDTree
+        near = cKDTree(whole.xyz[seen]).query(whole.xyz[bare], workers=-1)[1]
+        colour[bare] = colour[seen].mean((1, 2))[near][:, None, None]
+    say(f"colours taken from {len(frames)} photos")
+
+    if keep_state is not None:
+        keep_state.update(whole=whole, colour=colour, plain=plain, made_up=made_up, frames=frames, views=views, gain=gain, room=room, fit=fit)
+    limit = 7.0
+    full = to_splats(whole, colour, limit)
+    while len(full["xyz"]) > budget and limit < 60:
+        limit *= 1.25
+        full = to_splats(whole, colour, limit)
+    lite = to_splats(whole, colour, 1e9)
+    world, alpha = sc.fill_in(full, np.eye(4), 1.0, room)
+    fmap = sc.floor_map(world, alpha, room, blind)
+    off = [100 * (f / r - 1) for f, r in zip(fit.found, room)]
+    out = sc.write_scene(site, sc.make_id(name, str(session.info.get("capture_id", session.folder.name))), name, kind, full,
+                         sc.Fit(np.eye(4), 1.0, fit.found, fit.floor_rms, fit.wrong, fit.note), fmap, lite=lite,
+                         size_error_pct=max(map(abs, off)))
+    (out / "capture_to_room.json").write_text(json.dumps([[round(float(v), 7) for v in row] for row in fit.matrix]))
+    say(f"{name}: {len(full['xyz']):,} splats, walkable {fmap.meta['grid_free_m2']} m2, {out.name}")
+    if fit.note:
+        say(fit.note)
+    return out
+
+
+def main(argv: Optional[List[str]] = None) -> int:
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("capture", type=Path)
+    ap.add_argument("--site", required=True, type=Path, help="folder of the namma-space site")
+    ap.add_argument("--name")
+    ap.add_argument("--kind", default="Room")
+    ap.add_argument("--size", type=float, nargs=3, metavar=("L", "W", "H"))
+    ap.add_argument("--quick", action="store_true", help="skip putting the photos exactly in place (a minute faster, less sharp)")
+    a = ap.parse_args(argv)
+    try:
+        build(Session(a.capture), a.site, a.name, a.size, a.kind, exact=not a.quick)
+    except (CaptureError, sc.ScanError) as e:
+        print(e, file=sys.stderr)
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -1,0 +1,223 @@
+"""
+Namma Space: the capture folder. Phone, drone and old video all write the same thing, so one builder serves all three.
+
+    session.json    option (phone, drone, video), name, size_m [length, width, height] or null, started_at, device
+    poses.jsonl     one line per saved picture, in time order:
+                    {"i", "t" (s), "part", "pose" (16 numbers, camera to world, column by column; null if the
+                     camera did not know where it was),
+                     "k" and "kd" ([fx, fy, cx, cy, w, h] of the photo and of the depth picture),
+                     "image" and "depth" (file names, either may be null)}
+    frames/*.jpg    photos, upright
+    depth/*.png     16 bit, millimetres along the camera axis, 0 = unknown, same view as the photo
+    marks.json      names put on places while filming (optional)
+
+World: metres, +Y up, starting point and heading as they came. Camera: looks along -Z, +Y up, +X right.
+A phone that loses its position or is locked starts again from a new origin: that is a new part (0, 1, 2 ...).
+A line is written only after its files, so a recording that is cut off in the middle stays usable.
+"""
+
+from __future__ import annotations
+
+import json
+import re
+import secrets
+import threading
+import zipfile
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any, Dict, Iterator, List, NamedTuple, Optional, Sequence, Union
+
+import cv2
+import numpy as np
+
+OPTIONS = ("phone", "drone", "video")
+MAX_UNPACKED = 8 * 1024 ** 3
+
+
+class CaptureError(Exception):
+    """The recording cannot be used; the message says why."""
+
+
+class Frame(NamedTuple):
+    i: int
+    t: float
+    part: int
+    pose: Optional[np.ndarray]            # 4x4, camera to world; None if unknown
+    k: Optional[np.ndarray]               # fx, fy, cx, cy, w, h of the photo
+    kd: Optional[np.ndarray]              # the same for the depth picture
+    image: Optional[Path]
+    depth: Optional[Path]
+    stretch: Optional[np.ndarray] = None  # smooth correction of the depth picture, see pipeline/live/align.py
+
+    def read_depth(self) -> Optional[np.ndarray]:
+        """Metres, 0 = unknown."""
+        d = cv2.imread(str(self.depth), cv2.IMREAD_UNCHANGED) if self.depth else None
+        if d is None or d.ndim != 2:
+            return None
+        d = d.astype(np.float32) / 1000.0
+        return d if self.stretch is None else d * depth_factor(self.stretch, *d.shape)
+
+    def read_image(self) -> Optional[np.ndarray]:
+        """Colours in the order red, green, blue."""
+        b = cv2.imread(str(self.image), cv2.IMREAD_COLOR) if self.image else None
+        return None if b is None else cv2.cvtColor(b, cv2.COLOR_BGR2RGB)
+
+
+def depth_factor(row: np.ndarray, h: int, w: int) -> np.ndarray:
+    """What to multiply a depth picture with: c0 + c1 x + c2 y + c3 xx + c4 xy + c5 yy, x and y from -1 to 1."""
+    y, x = np.mgrid[0:h, 0:w]
+    x, y = (x + 0.5) / w * 2 - 1, (y + 0.5) / h * 2 - 1
+    return (row[0] + row[1] * x + row[2] * y + row[3] * x * x + row[4] * x * y + row[5] * y * y).astype(np.float32)
+
+
+def new_id(kind: str = "cap") -> str:
+    return kind + "_" + "".join(secrets.choice("abcdefghijklmnopqrstuvwxyz234567") for _ in range(12))
+
+
+class Writer:
+    """Makes a capture folder, one picture at a time. An existing folder is continued, never overwritten."""
+
+    def __init__(self, folder: Union[str, Path], option: str, name: str, size: Optional[Sequence[float]] = None,
+                 device: str = "", capture_id: Optional[str] = None, **more: Any) -> None:
+        if option not in OPTIONS:
+            raise CaptureError(f"unknown option {option}")
+        self.folder = Path(folder)
+        for sub in ("frames", "depth"):
+            (self.folder / sub).mkdir(parents=True, exist_ok=True)
+        self.info = dict(schema_version=1, capture_id=capture_id or new_id(), option=option, name=name,
+                         size_m=[float(v) for v in size] if size else None,
+                         started_at=datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"), device=device, **more)
+        old, self.count = self.folder / "poses.jsonl", 0
+        if old.exists():
+            before = Session(self.folder, strict=False)
+            self.info.update({k: before.info[k] for k in ("capture_id", "started_at") if k in before.info})
+            self.count = before.last
+            if old.stat().st_size and not old.read_bytes().endswith(b"\n"):
+                with open(old, "a", encoding="utf-8") as f:            # a line cut off by a crash
+                    f.write("\n")
+        self.save_info()
+        self._lines = open(old, "a", encoding="utf-8")
+        self._lock = threading.Lock()                                  # pictures may arrive on several connections at once
+
+    def save_info(self, **more: Any) -> None:
+        self.info.update(more)
+        write_whole(self.folder / "session.json", json.dumps(self.info, indent=2, ensure_ascii=False))
+
+    def add(self, t: float, pose: Optional[np.ndarray], image: Union[bytes, np.ndarray, None] = None, k: Optional[Sequence[float]] = None,
+            depth: Union[bytes, np.ndarray, None] = None, kd: Optional[Sequence[float]] = None, part: int = 0) -> int:
+        """image: JPEG bytes or an RGB array; depth: PNG bytes or metres."""
+        if image is not None and not isinstance(image, bytes):
+            image = cv2.imencode(".jpg", cv2.cvtColor(image, cv2.COLOR_RGB2BGR), [cv2.IMWRITE_JPEG_QUALITY, 88])[1].tobytes()
+        if depth is not None and not isinstance(depth, bytes):
+            mm = np.clip(np.round(np.nan_to_num(depth) * 1000), 0, 65535).astype(np.uint16)
+            depth = cv2.imencode(".png", mm, [cv2.IMWRITE_PNG_COMPRESSION, 1])[1].tobytes()
+        with self._lock:
+            i = self.count = self.count + 1
+        img, dep = f"frames/{i:06d}.jpg" if image else None, f"depth/{i:06d}.png" if depth else None
+        if image:
+            (self.folder / img).write_bytes(image)
+        if depth:
+            (self.folder / dep).write_bytes(depth)
+        line = dict(i=i, t=round(float(t), 3), part=int(part),
+                    pose=None if pose is None else [round(float(v), 6) for v in np.asarray(pose).T.ravel()],
+                    k=_short(k), kd=_short(kd), image=img, depth=dep)
+        with self._lock:
+            self._lines.write(json.dumps(line) + "\n")
+            self._lines.flush()
+        return i
+
+    def close(self, **more: Any) -> None:
+        if not self._lines.closed:
+            self._lines.close()
+            self.save_info(frames=self.count, done=True, **more)
+
+
+class Session:
+    """Reads a capture folder. Lines that are cut off or whose files are missing are left out."""
+
+    def __init__(self, folder: Union[str, Path], strict: bool = True) -> None:
+        self.folder = Path(folder)
+        try:
+            self.info: Dict[str, Any] = json.loads((self.folder / "session.json").read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            self.info = dict(option="phone", name=self.folder.name, size_m=None)
+        self.name = str(self.info.get("name") or self.folder.name)
+        self.size = self.info.get("size_m") or None
+        self.option = self.info.get("option", "phone")
+        self.frames: List[Frame] = []
+        self.last = 0                                                  # highest picture number used so far
+        path = self.folder / "poses.jsonl"
+        if not path.is_file():
+            raise CaptureError(f"{self.folder.name}: no poses.jsonl, so nothing was recorded here")
+        for text in path.read_text(encoding="utf-8", errors="replace").splitlines():
+            f = self._line(text)
+            if f:
+                self.frames.append(f)
+        self.frames.sort(key=lambda f: f.i)                            # several connections may finish out of order
+        if strict and not self.frames:
+            raise CaptureError(f"{self.folder.name}: the recording is empty")
+
+    def _line(self, text: str) -> Optional[Frame]:
+        try:
+            v = json.loads(text)
+            self.last = max(self.last, int(v["i"]))
+            pose = None
+            if v.get("pose") is not None:
+                pose = np.array(v["pose"], float).reshape(4, 4).T
+                if not np.isfinite(pose).all() or abs(np.linalg.det(pose[:3, :3]) - 1) > 0.02:
+                    return None
+            files = {}
+            for key, cam in (("image", "k"), ("depth", "kd")):
+                path = self.folder / v[key] if v.get(key) and v.get(cam) else None
+                if path and (self.folder.resolve() not in path.resolve().parents or not path.is_file() or not path.stat().st_size):
+                    path = None
+                files[key] = (path, np.array(v[cam], float) if path else None)
+            (image, k), (depth, kd) = files["image"], files["depth"]
+            if image is None and depth is None:
+                return None
+            return Frame(int(v["i"]), float(v["t"]), int(v.get("part", 0)), pose, k, kd, image, depth)
+        except (ValueError, KeyError, TypeError):
+            return None
+
+    def placed(self) -> List[Frame]:
+        return [f for f in self.frames if f.pose is not None]
+
+    def with_depth(self) -> Iterator[Frame]:
+        return (f for f in self.frames if f.depth and f.pose is not None)
+
+    def with_image(self) -> Iterator[Frame]:
+        return (f for f in self.frames if f.image and f.pose is not None)
+
+    def marks(self) -> List[Dict[str, Any]]:
+        try:
+            return list(json.loads((self.folder / "marks.json").read_text(encoding="utf-8")))
+        except (OSError, ValueError, TypeError):
+            return []
+
+
+def unpack(zip_path: Union[str, Path], into: Union[str, Path]) -> Path:
+    """A recording saved on the phone as one .zip. Only the files of a capture folder are taken out."""
+    into = Path(into)
+    wanted = re.compile(r"(?:^|/)(session\.json|poses\.jsonl|marks\.json|frames/[\w-]+\.jpg|depth/[\w-]+\.png)$")
+    with zipfile.ZipFile(zip_path) as z:
+        items = [(e, m.group(1)) for e in z.infolist() for m in [wanted.search(e.filename)] if m]
+        if not any(name == "poses.jsonl" for _, name in items):
+            raise CaptureError("This .zip is not a Namma Space recording")
+        if sum(e.file_size for e, _ in items) > MAX_UNPACKED:
+            raise CaptureError("This .zip is too large")
+        for e, name in items:
+            out = into / name
+            out.parent.mkdir(parents=True, exist_ok=True)
+            out.write_bytes(z.read(e))
+    return into
+
+
+def write_whole(path: Path, text: str) -> None:
+    """Never leaves half a file behind."""
+    tmp = path.with_name(path.name + ".part")
+    tmp.write_text(text, encoding="utf-8")
+    tmp.replace(path)
+
+
+def _short(k: Optional[Sequence[float]]) -> Optional[List[float]]:
+    return None if k is None else [round(float(v), 3) for v in k]
