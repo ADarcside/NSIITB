@@ -69,6 +69,19 @@ def tiles(m: LiveMap, fit: sc.Fit, least: float) -> Shape:
     return Shape(s.xyz @ r.T + fit.matrix[:3, 3], n @ (r / fit.scale).T, ua @ r.T, va @ r.T)
 
 
+def without_crumbs(shape: Shape, voxel: float, least: float = 0.07) -> Shape:
+    """Small pieces of surface that hang in the air and touch nothing are faults of the depth pictures. least: square metres."""
+    from scipy.ndimage import label
+    cell = max(0.05, 1.5 * voxel)
+    at = np.floor(shape.xyz / cell).astype(int)
+    at -= at.min(0)
+    grid = np.zeros(at.max(0) + 1, bool)
+    grid[tuple(at.T)] = True
+    part = label(grid, np.ones((3, 3, 3)))[0][tuple(at.T)]
+    keep = np.bincount(part)[part] * voxel ** 2 >= least
+    return Shape(*(v[keep] for v in shape))
+
+
 def flatten(shape: Shape, room: Sequence[float], reach: float = 0.10) -> Tuple[Shape, np.ndarray]:
     """Puts tiles that lie close to a wall, the floor or the ceiling exactly on it. Also returns which plane each is on."""
     xyz, normal, ua, va = (np.array(v) for v in shape)
@@ -156,8 +169,9 @@ def open_side(free: np.ndarray, solid: np.ndarray) -> np.ndarray:
 
 
 def close_walls(shape: Shape, on: np.ndarray, room: Sequence[float], m: LiveMap, fit: sc.Fit, least: float,
-                state: Tuple[np.ndarray, np.ndarray, np.ndarray], step: float = 0.05) -> Shape:
-    """Tiles for the parts of walls, floor and ceiling where nothing was measured."""
+                state: Tuple[np.ndarray, np.ndarray, np.ndarray], voxel: float) -> Shape:
+    """Tiles for the parts of walls, floor and ceiling where nothing was measured: large ones, and small ones along the edges of
+    what was measured, so that no gap stays between them."""
     seen, free, solid = state
     reach = open_side(free, solid)
     dims = np.array(free.shape)
@@ -166,7 +180,7 @@ def close_walls(shape: Shape, on: np.ndarray, room: Sequence[float], m: LiveMap,
     out: List[Tuple[np.ndarray, ...]] = []
     for p, (axis, at, side) in enumerate(planes(room)):
         b, c = [k for k in range(3) if k != axis]
-        nb_, nc = max(1, int(round(size[b] / step))), max(1, int(round(size[c] / step)))
+        nb_, nc = (2 * max(1, int(round(size[k] / (2 * voxel)))) for k in (b, c))
         sb, sc_ = size[b] / nb_, size[c] / nc
         have = np.zeros((nb_, nc), np.uint8)
         near = np.abs(shape.xyz[:, axis] - at) < 0.12
@@ -175,11 +189,15 @@ def close_walls(shape: Shape, on: np.ndarray, room: Sequence[float], m: LiveMap,
         ok = (i >= 0) & (j >= 0) & (i < nb_) & (j < nc)
         have[i[ok], j[ok]] = 1
         have = cv2.morphologyEx(have, cv2.MORPH_CLOSE, np.ones((3, 3), np.uint8))
-        i, j = np.nonzero(have == 0)
-        if not len(i):
+        whole = have.reshape(nb_ // 2, 2, nc // 2, 2).max((1, 3)) == 0                     # four empty cells: one large tile
+        have[np.repeat(np.repeat(whole, 2, 0), 2, 1)] = 1
+        (i, j), (i2, j2) = np.nonzero(have == 0), np.nonzero(whole)
+        if not len(i) + len(i2):
             continue
+        large = np.r_[np.ones(len(i)), np.full(len(i2), 2.0)]
+        i, j = np.r_[i + 0.5, 2 * i2 + 1.0], np.r_[j + 0.5, 2 * j2 + 1.0]
         xyz = np.zeros((len(i), 3))
-        xyz[:, axis], xyz[:, b], xyz[:, c] = at, low[b] + (i + 0.5) * sb, low[c] + (j + 0.5) * sc_
+        xyz[:, axis], xyz[:, b], xyz[:, c] = at, low[b] + i * sb, low[c] + j * sc_
 
         def cube(depth: float) -> Tuple[np.ndarray, ...]:
             r = np.array(xyz)
@@ -197,7 +215,7 @@ def close_walls(shape: Shape, on: np.ndarray, room: Sequence[float], m: LiveMap,
         use = inside & (outward < 4)
         k = int(use.sum())
         n, ua, va = np.zeros((k, 3)), np.zeros((k, 3)), np.zeros((k, 3))
-        n[:, axis], ua[:, b], va[:, c] = side, sb, sc_
+        n[:, axis], ua[:, b], va[:, c] = side, sb * large[use], sc_ * large[use]
         out.append((xyz[use], n, ua, va))
     if not out:
         return Shape(*(np.zeros((0, 3)) for _ in range(4)))
@@ -415,12 +433,12 @@ def build(session: Session, site: Union[str, Path], name: Optional[str] = None, 
     voxel = next((v for v in (0.025, 0.035, 0.05, 0.07) if len(s.xyz) * (0.05 / v) ** 2 < 1.6e6), 0.07)
     if voxel != 0.05:
         m = fuse(session, voxel)
-    shape, on = flatten(tiles(m, fit, least), room)
+    shape, on = flatten(without_crumbs(tiles(m, fit, least), voxel), room)
     keep = drop_specks(shape, on, voxel)
     inside = (np.abs(shape.xyz[:, 0]) < room[0] / 2 + 1.5) & (np.abs(shape.xyz[:, 2]) < room[1] / 2 + 1.5)
     keep &= inside & (shape.xyz[:, 1] > -0.3) & (shape.xyz[:, 1] < room[2] + 0.3)
     shape, on = fill_gaps(Shape(*(v[keep] for v in shape)), on[keep], room, voxel)
-    extra = close_walls(shape, on, room, m, fit, least, room_state(m, fit, shape, room, least))
+    extra = close_walls(shape, on, room, m, fit, least, room_state(m, fit, shape, room, least), voxel)
     blind = unknown_floor(m, fit, room, least)
     if session.option != "drone" and len(blind):                       # where the person walked there is room to walk
         from scipy.spatial import cKDTree
@@ -437,6 +455,7 @@ def build(session: Session, site: Union[str, Path], name: Optional[str] = None, 
     unseen[made_up] = tidy(whole.xyz[made_up], unseen[made_up], seen[made_up])
     colour[unseen] = mark(Shape(*(v[unseen] for v in whole)))
     open_ = ~behind(whole, made_up, room)                              # what stands behind furniture is not missing
+    area = np.linalg.norm(whole.ua, axis=1) * np.linalg.norm(whole.va, axis=1)
     bare = ~seen & ~made_up                                            # measured, but no photo shows it: colour of the nearest
     if bare.any() and seen.any():
         from scipy.spatial import cKDTree
@@ -474,7 +493,8 @@ def build(session: Session, site: Union[str, Path], name: Optional[str] = None, 
                          sc.Fit(np.eye(4), 1.0, fit.found, fit.floor_rms, fit.wrong, fit.note), fmap, lite=lite,
                          pois=names.as_places(things, marks), size_error_pct=max(map(abs, off)))
     report = dict(name=name, option=session.option, size_m=[round(v, 3) for v in final], measured_m=[round(v, 3) for v in room], note=note,
-                  not_seen_m2=round(float((unseen & open_).sum() * 0.05 ** 2), 1), taken_as_flat_m2=round(float((made_up & agreed).sum() * 0.05 ** 2), 1), walkable_m2=fmap.meta["grid_free_m2"], things=things,
+                  not_seen_m2=round(float(area[unseen & open_].sum()), 1),
+                  taken_as_flat_m2=round(float(area[made_up & ~unseen].sum()), 1), walkable_m2=fmap.meta["grid_free_m2"], things=things,
                   capture_to_room=np.round(to_room, 7).tolist(), first_after_s=round(time.time() - t0, 1))
     save = lambda: (out / "build.json").write_text(json.dumps(report, indent=1, ensure_ascii=False), encoding="utf-8")
     save()

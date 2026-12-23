@@ -50,7 +50,8 @@ class Flight:
         with self.lock:
             s = self.map.surface(0.3)
             fit = sc.Fit(np.eye(4), 1.0, np.array(self.size), 0.0, None, "")
-            _, free, solid = room_state(self.map, fit, Shape(s.xyz, s.normal, s.xyz, s.xyz), self.size, 0.3)
+            # one look at something far away says little about where that is, but the space in between is certainly free
+            _, free, solid = room_state(self.map, fit, Shape(s.xyz, s.normal, s.xyz, s.xyz), self.size, 0.03)
         state = np.zeros(free.shape, np.uint8)
         state[free], state[solid] = explore.FREE, explore.SOLID
         l, w, h = self.size
