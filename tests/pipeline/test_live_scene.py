@@ -2,13 +2,14 @@
 
 import json
 from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
 
 import numpy as np
 import pytest
 from scipy.spatial.transform import Rotation
 
 from pipeline import scan as sc
-from pipeline.live import fixes
+from pipeline.live import fixes, gpu
 from pipeline.live.align import align, join_parts
 from pipeline.live.plan import in_room
 from pipeline.live.scene import build, to_tape
@@ -185,3 +186,33 @@ def test_two_programs_write_into_one_site(tmp_path):
     with ThreadPoolExecutor(8) as pool:
         list(pool.map(one, range(40)))
     assert len(n) == 40 and not (root / ".lock").exists()
+
+
+def test_picture_from_a_graphics_card_comes_back_into_the_room(tmp_path, monkeypatch):
+    """The card itself cannot be tested here: a stand-in gives the start points back as trained splats."""
+    session = record(tmp_path / "c", walk(24))
+
+    def pretend(command, log):
+        if command[0] == "ns-train":
+            data = Path(command[command.index("--data") + 1])
+            t = json.loads((data / "transforms.json").read_text(encoding="utf-8"))
+            assert len(t["frames"]) == 24 and all((data / f["file_path"]).is_file() for f in t["frames"])
+            eye = np.array([np.array(f["transform_matrix"])[:3, 3] for f in t["frames"]])
+            assert (np.abs(eye[:, [0, 2]]) < np.array(SIZE[:2]) / 2).all() and abs(np.median(eye[:, 1]) - 1.45) < 0.2
+            return
+        points = sc.read_ply(tmp_path / "work" / "data" / "points.ply")
+        names = ["x", "y", "z", "f_dc_0", "f_dc_1", "f_dc_2", *(f"f_rest_{i}" for i in range(9)), "opacity",
+                 "scale_0", "scale_1", "scale_2", "rot_0", "rot_1", "rot_2", "rot_3"]
+        n = len(points["xyz"])
+        away = np.vstack([points["xyz"], points["xyz"] + [30, 0, 0]])  # fog outside the room has to go
+        v = np.hstack([away, np.tile(points["f0"], (2, 1)), np.zeros((2 * n, 9)), np.full((2 * n, 1), 3.0), np.full((2 * n, 3), -4.0), np.tile([1.0, 0, 0, 0], (2 * n, 1))])
+        out = Path(command[command.index("--output-dir") + 1])
+        out.mkdir(parents=True)
+        head = f"ply\nformat binary_little_endian 1.0\nelement vertex {2 * n}\n" + "".join(f"property float {k}\n" for k in names) + "end_header\n"
+        (out / "splat.ply").write_bytes(head.encode() + v.astype("<f4").tobytes())
+    monkeypatch.setattr(gpu, "run", pretend)
+    out = gpu.finish(session, tmp_path / "site", tmp_path / "work", log=quiet, exact=False)
+    s, _, _ = in_room(out)
+    assert (np.abs(s["world"][:, [0, 2]]) < np.array(SIZE[:2]) / 2 + 0.6).all() and len(s["world"]) > 20000
+    manifest = json.loads((out / "manifest.json").read_text(encoding="utf-8"))
+    assert manifest["version"] == 2 and (out / "grid.json").is_file()
