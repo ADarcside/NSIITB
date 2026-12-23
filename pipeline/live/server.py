@@ -310,6 +310,7 @@ class Side(BaseHTTPRequestHandler):
             self.check(url)
             work(url.path, dict(urllib.parse.parse_qsl(url.query)))
         except Bad as e:
+            self.close_connection = self.close_connection or self.command == "POST"            # its body may not have been read
             self.answer(dict(error=str(e)), e.code)
         except (BrokenPipeError, ConnectionResetError, TimeoutError):
             self.close_connection = True

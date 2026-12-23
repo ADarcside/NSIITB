@@ -11,6 +11,7 @@ Runs on the processor only. A film that cannot be measured still gives a sketch 
 
 from __future__ import annotations
 
+import os
 import shutil
 import tempfile
 from concurrent.futures import ThreadPoolExecutor
@@ -29,8 +30,9 @@ from pipeline.live.track import Track, follow
 Log = Callable[[str], None]
 FILMS = (".mp4", ".mov", ".m4v", ".mkv", ".avi", ".webm", ".3gp")
 SIZE = 1280                               # pictures are kept at this size (long side)
-MOST = 360                                # pictures, and depth pictures, at most
-MOST_DEPTH = 150
+MOST, MOST_LONG = 360, 900                # pictures at most, from a short and from a long film
+LONG_FILM = 200.0                         # seconds
+MOST_DEPTH = 150                          # depth pictures
 SOURCES = 6                               # photos that each depth picture is made with
 HELD_AT = 1.45                            # usual height of a phone while filming, when nobody measured the room
 
@@ -42,19 +44,83 @@ class Picture(NamedTuple):
 
 # ---------- pictures ----------
 
-def pictures(film: Union[str, Path], into: Path, log: Log = lambda text: None, share: float = 0.07) -> List[Picture]:
-    """Takes sharp pictures out of a film: a new one whenever the view has moved by a part of the picture, or after 0.6 s."""
+def pictures(film: Union[str, Path], into: Path, log: Log = lambda text: None) -> List[Picture]:
+    """Takes sharp pictures out of a film: from a short one a new picture whenever the view has moved, from a long one (filmed
+    slowly, as the capture rules say) at even distances, without reading all of it."""
     film, copy = Path(film), None
-    cap = cv2.VideoCapture(str(film))
-    if not cap.isOpened():                                             # a folder with letters that OpenCV cannot read
+    if not _opens(film):                                               # a folder with letters that OpenCV cannot read
         copy = Path(tempfile.mkdtemp()) / ("film" + film.suffix.lower())
         shutil.copyfile(film, copy)
-        cap = cv2.VideoCapture(str(copy))
+        film = copy
+    into.mkdir(parents=True, exist_ok=True)
+    try:
+        cap = cv2.VideoCapture(str(film))
         if not cap.isOpened():
             raise CaptureError("This film cannot be opened. Save it as .mp4 (H.264) and try again")
-    into.mkdir(parents=True, exist_ok=True)
-    rate = cap.get(cv2.CAP_PROP_FPS) or 30.0
-    rate = rate if 1 < rate < 250 else 30.0
+        rate, frames = cap.get(cv2.CAP_PROP_FPS) or 30.0, cap.get(cv2.CAP_PROP_FRAME_COUNT)
+        cap.release()
+        rate = rate if 1 < rate < 250 else 30.0
+        seconds = frames / rate if frames > 0 else 0.0
+        out = _long(film, into, seconds) if seconds > LONG_FILM else _short(film, into, rate)
+    finally:
+        if copy:
+            shutil.rmtree(copy.parent, ignore_errors=True)
+    log(f"{len(out)} pictures from {out[-1].t if out else 0:.0f} s of film")
+    return out
+
+
+def _opens(film: Path) -> bool:
+    cap = cv2.VideoCapture(str(film))
+    ok = cap.isOpened()
+    cap.release()
+    return ok
+
+
+def _sharp(img: np.ndarray) -> float:
+    s = 640 / max(img.shape[:2])
+    small = cv2.resize(img, None, fx=s, fy=s, interpolation=cv2.INTER_AREA)
+    return float(cv2.Laplacian(cv2.cvtColor(small, cv2.COLOR_BGR2GRAY), cv2.CV_32F).var())
+
+
+def _keep(img: np.ndarray, file: Path) -> None:
+    s = SIZE / max(img.shape[:2])
+    img = cv2.resize(img, None, fx=s, fy=s, interpolation=cv2.INTER_AREA) if s < 1 else img
+    file.write_bytes(cv2.imencode(".jpg", img, [cv2.IMWRITE_JPEG_QUALITY, 92])[1].tobytes())
+
+
+def _long(film: Path, into: Path, seconds: float) -> List[Picture]:
+    """One picture for each of many places in the film: the sharpest of three that follow each other. Several readers at once."""
+    count = int(min(MOST_LONG, 2.0 * seconds))
+    times = (np.arange(count) + 0.5) * seconds / count
+    readers = max(1, min(6, os.cpu_count() or 1))
+
+    def read(part: np.ndarray) -> List[Picture]:
+        out, cap = [], cv2.VideoCapture(str(film))
+        try:
+            for i in part:
+                cap.set(cv2.CAP_PROP_POS_MSEC, float(times[i]) * 1000)
+                best: Tuple[float, Optional[np.ndarray]] = (-1.0, None)
+                for _ in range(3):
+                    ok, img = cap.read()
+                    if not ok:
+                        break
+                    sharp = _sharp(img)
+                    if sharp > best[0]:
+                        best = (sharp, img)
+                if best[1] is not None:
+                    file = into / f"{i + 1:06d}.jpg"
+                    _keep(best[1], file)
+                    out.append(Picture(float(times[i]), file))
+        finally:
+            cap.release()
+        return out
+    with ThreadPoolExecutor(readers) as pool:
+        return [p for part in pool.map(read, np.array_split(np.arange(count), readers)) for p in part]
+
+
+def _short(film: Path, into: Path, rate: float, share: float = 0.07) -> List[Picture]:
+    """A new picture whenever the view has moved by a part of the picture, or after 0.6 s."""
+    cap = cv2.VideoCapture(str(film))
     skip = max(1, round(rate / 12))
     out: List[Tuple[Picture, float]] = []
     before: Optional[np.ndarray] = None
@@ -69,36 +135,29 @@ def pictures(film: Union[str, Path], into: Path, log: Log = lambda text: None, s
                 continue
             t = cap.get(cv2.CAP_PROP_POS_MSEC) / 1000 or i / rate
             t = t if t > (out[-1][0].t if out else -1) else i / rate
-            small = cv2.cvtColor(cv2.resize(img, None, fx=160 / max(img.shape[:2]), fy=160 / max(img.shape[:2]), interpolation=cv2.INTER_AREA),
-                                 cv2.COLOR_BGR2GRAY).astype(np.float32)
+            s = 160 / max(img.shape[:2])
+            small = cv2.cvtColor(cv2.resize(img, None, fx=s, fy=s, interpolation=cv2.INTER_AREA), cv2.COLOR_BGR2GRAY).astype(np.float32)
             if before is not None and before.shape == small.shape:
                 (dx, dy), sure = cv2.phaseCorrelate(before, small, _window(small.shape))
                 since += min(0.3, float(np.hypot(dx, dy)) / 160) if sure > 0.05 else 0.04
             before = small
-            half = cv2.resize(img, None, fx=640 / max(img.shape[:2]), fy=640 / max(img.shape[:2]), interpolation=cv2.INTER_AREA)
-            waiting.append((float(cv2.Laplacian(cv2.cvtColor(half, cv2.COLOR_BGR2GRAY), cv2.CV_32F).var()), t, since, img))
-            waiting = waiting[-6:]
+            waiting = [*waiting, (_sharp(img), t, since, img)][-6:]
             if not out or since >= share or t - last >= 0.6:
                 late = [w for w in waiting if w[2] >= 0.6 * since] or waiting[-1:]
                 _, at, way, img = max(late, key=lambda w: w[0])
-                s = min(1.0, SIZE / max(img.shape[:2]))
-                img = cv2.resize(img, None, fx=s, fy=s, interpolation=cv2.INTER_AREA) if s < 1 else img
                 file = into / f"{len(out) + 1:06d}.jpg"
-                file.write_bytes(cv2.imencode(".jpg", img, [cv2.IMWRITE_JPEG_QUALITY, 92])[1].tobytes())
+                _keep(img, file)
                 out.append((Picture(at, file), way))
                 since, last = since - way, at
                 waiting = [(a, b, c - way, d) for a, b, c, d in waiting if b > at]
     finally:
         cap.release()
-        if copy:
-            shutil.rmtree(copy.parent, ignore_errors=True)
     if len(out) > MOST:                                                # leave out those that moved least
         way = np.cumsum([w + 0.01 for _, w in out])
         keep = np.unique(np.searchsorted(way, np.linspace(way[0], way[-1], MOST)).clip(0, len(out) - 1))
         for q in set(range(len(out))) - set(keep.tolist()):
             out[q][0].file.unlink()
         out = [out[q] for q in keep]
-    log(f"{len(out)} pictures from {out[-1][0].t if out else 0:.0f} s of film")
     return [p for p, _ in out]
 
 
