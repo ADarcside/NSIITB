@@ -35,6 +35,10 @@ Laptops load the full scene straight away; phones start with a lighter version s
 
 **Two rooms.** The Round 2 site shows two real rooms, K-720 and Room 3, each with all four walls, floor, ceiling and furniture. Room 3 (6.05 × 3.40 × 2.61 m) went through the same pipeline code with its own config ([`pipeline/config/room3/lab_dense_antifog.yaml`](pipeline/config/room3/lab_dense_antifog.yaml): more frames, an anti-fog training setting and two skipped clips where a foot and a thumb were in shot), then the photo-checked fixer ([`pipeline/autofix.py`](pipeline/autofix.py)). A **Room** menu under the search box switches between them. For a space with several rooms on one floor, the plan is one continuous walk through the doorways, run through the same pipeline as a single scene; we have not tested that on a real multi-room space yet. Separate floors are not joined: today each floor would be its own scene with its own link.
 
+## Live capture (this branch)
+
+The branch `live-capture` adds a program for the laptop that makes a walkable room within minutes, on a normal laptop without a GPU. A phone shows a live 3D map while filming and marks what is still missing. An old video first becomes a sketch and then a measured room. A drone captures a room in simulation. Pieces can be moved, removed and added afterwards. How to start it and what has been tested: [docs/live-capture.md](docs/live-capture.md).
+
 ## Round 2: find a place, follow the path
 
 Round 2 adds **POI labels, search and walkable-path navigation** to the same viewer. All of it lives on this branch, [`round-2`](https://github.com/ADarcside/NSIITB/tree/round-2). The [`main`](https://github.com/ADarcside/NSIITB/tree/main) branch stays exactly as we submitted it for Round 1.
