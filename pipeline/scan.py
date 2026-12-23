@@ -16,6 +16,7 @@ import itertools
 import json
 import shutil
 import struct
+import time
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, List, NamedTuple, Optional, Sequence, Tuple, Union
@@ -645,6 +646,39 @@ def write_scene(site: Union[str, Path], key: str, name: str, kind: str, full: Un
     tmp.write_text(json.dumps(rooms, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
     tmp.replace(menu)
     return final
+
+
+def replace_splats(scene: Path, full: Splats, lite: Optional[Splats] = None) -> None:
+    """A better picture for a scene that may be open in a browser. The files keep their names."""
+    manifest = json.loads((scene / "manifest.json").read_text(encoding="utf-8"))
+    new = []
+    for role, splats in (("full", full), ("lite", lite)):
+        if splats is None:
+            continue
+        entry = manifest["asset_table"][manifest["assets"][role]]
+        tmp = scene / (entry["uri"] + ".part")
+        write_spz(tmp, splats)
+        raw = tmp.read_bytes()
+        entry.update(sha256=hashlib.sha256(raw).hexdigest(), bytes=len(raw), gaussians=len(splats["xyz"]))
+        new.append((tmp, scene / entry["uri"]))
+    manifest["version"] = int(manifest.get("version", 1)) + 1
+    tmp = scene / "manifest.json.part"
+    tmp.write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
+    for a, b in [*new, (tmp, scene / "manifest.json")]:
+        move_over(a, b)
+
+
+def move_over(new: Path, old: Path, patience: float = 15.0) -> None:
+    """Puts a finished file in the place of another. On Windows this has to wait while somebody still reads the old one."""
+    end = time.time() + patience
+    while True:
+        try:
+            new.replace(old)
+            return
+        except PermissionError:
+            if time.time() > end:
+                raise
+            time.sleep(0.2)
 
 
 def count_splats(path: Union[str, Path]) -> int:

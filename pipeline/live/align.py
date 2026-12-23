@@ -18,6 +18,7 @@ import cv2
 import numba as nb
 import numpy as np
 
+from pipeline.live.livemap import LiveMap, _at, _slope
 from pipeline.live.session import Frame
 
 LONG = 720                                # photos are searched at this size (long side)
@@ -42,6 +43,8 @@ def find_details(frame: Frame) -> Tuple[np.ndarray, np.ndarray, float]:
     if grey is None:
         return np.zeros((0, 2), np.float32), np.zeros((0, 128), np.float32), 1.0
     s = min(1.0, LONG / max(grey.shape))
+    if grey.mean() < 80:                                               # dark: use the whole range
+        grey = cv2.normalize(grey, None, 0, 255, cv2.NORM_MINMAX)
     if s < 1:
         grey = cv2.resize(grey, None, fx=s, fy=s, interpolation=cv2.INTER_AREA)
     sift = cv2.SIFT_create(4 * PER_PHOTO, 3, 0.012, 12)
@@ -240,7 +243,7 @@ def _build(r, c, x, start, cam, uv, z, f, soft, depth_sd, s, g, hinv, bp, w_all)
                         t += jc[k, u] * jp[k, v]
                     hinv[o, u, v] = wt * t                             # camera-point block, one per observation
         for k in range(3):
-            h[k, k] += 1e-3 + 1e-4 * h[k, k]
+            h[k, k] += 0.01                                            # any more would hold the scale of the whole room back
         hi = np.linalg.inv(h)
         bp[p, :3] = hi @ b
         for o in range(a0, a1):
@@ -291,7 +294,7 @@ def _log(r: np.ndarray) -> np.ndarray:
 
 
 def adjust(r: np.ndarray, c: np.ndarray, x: np.ndarray, start: np.ndarray, cam: np.ndarray, uv: np.ndarray, z: np.ndarray,
-           f: np.ndarray, steps: np.ndarray, down: np.ndarray, rounds: Sequence[float] = (24, 24, 12, 12, 6, 6, 3, 3, 2, 2, 2, 2)
+           f: np.ndarray, steps: np.ndarray, down: np.ndarray, rounds: Sequence[float] = (24, 24, 12, 12, 6, 6, 3, 3, 2, 2, 2, 2), loose: float = 4.0
            ) -> Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
     """Bundle adjustment. steps: rows (i, j) of photos that follow each other in the same part; down (n, 3): gravity as each
     camera measured it. Returns turns, centres, points and the weight that every observation kept."""
@@ -306,7 +309,8 @@ def adjust(r: np.ndarray, c: np.ndarray, x: np.ndarray, start: np.ndarray, cam: 
     eye = np.eye(3)
     for soft in rounds:
         s, g = np.zeros((6 * n, 6 * n)), np.zeros(6 * n)
-        _build(r, c, x, start, cam, uv, z, f, float(soft), 0.06, s, g, hcp, bp, w_all)
+        # the phone's depth helps to begin with, but at edges it is too short: the steps between photos set the scale in the end
+        _build(r, c, x, start, cam, uv, z, f, float(soft), 0.06 if soft > 6 else loose, s, g, hcp, bp, w_all)
         # steps between photos: turn error seen from camera j, move error seen from camera i
         now_r = np.einsum("nij,nkj->nik", r[j], r[i])
         er = _log(np.einsum("nij,nkj->nik", now_r, rel_r))
@@ -364,7 +368,44 @@ def fit_stretch(ratio: np.ndarray, x: np.ndarray, y: np.ndarray, base: float) ->
 # ---------- the whole step ----------
 
 def align(frames: Sequence[Frame], log: Log = lambda text: None) -> Aligned:
-    """Corrected camera positions and depth factors for all frames of a recording (with and without a photo)."""
+    """Corrected camera positions and depth factors for all frames of a recording (with and without a photo). Uses the photos if
+    they can be matched, else the depth alone, and keeps a result only if the depth pictures fit together better than before."""
+    found = align_by_photos(frames, log)
+    if found.ok:
+        before, after = agreement(frames, None), agreement(frames, found)
+        log(f"depth within 3 cm of the map: {100 * before:.0f} -> {100 * after:.0f} percent")
+        if after >= before - 0.01 or np.isnan(after):
+            return found
+        log("the photos made it worse, so they are not used for this")
+    return align_by_map(frames, log)
+
+
+def agreement(frames: Sequence[Frame], fix: Optional[Aligned]) -> float:
+    """Share of the depth that lies within 3 cm of the surface that all depth pictures make together."""
+    use = [i for i, f in enumerate(frames) if f.depth]
+    if len(use) < 5:
+        return float("nan")
+    use = use[::max(1, len(use) // 250)]
+    m, pictures = LiveMap(0.05, colour=False), []
+    for i in use:
+        f = frames[i] if fix is None else frames[i]._replace(pose=fix.poses[i], stretch=fix.stretch[i])
+        pictures.append((f.read_depth(), f.pose, f.kd))
+        m.add(*pictures[-1])
+    pts = []
+    for d, pose, kd in pictures:
+        r, c = np.mgrid[3:d.shape[0]:7, 3:d.shape[1]:7]
+        z = d[r, c]
+        ok = (z > 0.3) & (z < 4)
+        q = np.stack([(c[ok] + 0.5 - kd[2]) / kd[0] * z[ok], -(r[ok] + 0.5 - kd[3]) / kd[1] * z[ok], -z[ok]], 1)
+        pts.append(q @ pose[:3, :3].T + pose[:3, 3])
+    pts, near = np.concatenate(pts), np.zeros(2)
+    n = np.zeros(len(pts), np.int64)
+    _pull(pts, n, np.ones(len(pts)), np.zeros((1, 3)), np.zeros(1), np.zeros((1, 3)), m.table, m.tsdf[:m.n], m.weight[:m.n], m.voxel,
+          m.trunc, 0.13, np.zeros((1, 4, 4)), np.zeros((1, 4)), near)
+    return float(near[1] / len(pts))
+
+
+def align_by_photos(frames: Sequence[Frame], log: Log = lambda text: None) -> Aligned:
     all_poses = np.array([f.pose for f in frames])
     same = Aligned(all_poses, np.tile([1.0, 0, 0, 0, 0, 0], (len(frames), 1)), 0.0, 0.0, 0, False)
     photo = [i for i, f in enumerate(frames) if f.image]
@@ -408,7 +449,7 @@ def align(frames: Sequence[Frame], log: Log = lambda text: None) -> Aligned:
     where = np.concatenate([d[0] for d in found])[used]
     f = 0.5 * (k[:, 0] + k[:, 1])
     uv = (where - k[cam, 2:4]) / k[cam, :2] * f[cam, None]             # square pixels, centre at 0
-    z = np.zeros(len(used), np.float64)
+    z, even = np.zeros(len(used)), np.zeros(len(used), bool)
     depth = [d.read_depth() for d in fs]
     for i, d in enumerate(depth):
         on = np.nonzero(cam == i)[0]
@@ -417,12 +458,11 @@ def align(frames: Sequence[Frame], log: Log = lambda text: None) -> Aligned:
         kd = fs[i].kd
         cc = np.floor(uv[on, 0] / f[i] * kd[0] + kd[2]).astype(int)
         rr = np.floor(uv[on, 1] / f[i] * kd[1] + kd[3]).astype(int)
-        ok = (cc >= 1) & (rr >= 1) & (cc < d.shape[1] - 1) & (rr < d.shape[0] - 1)
-        v = np.zeros(len(on))
-        v[ok] = d[rr[ok], cc[ok]]
-        near = np.stack([d[rr[ok] + p, cc[ok] + q] for p, q in ((-1, 0), (1, 0), (0, -1), (0, 1))])
-        v[ok] *= (np.abs(near - v[ok]).max(0) < 0.06 * v[ok] + 0.02)   # not on a depth step
-        z[on] = v
+        ok = (cc >= 0) & (rr >= 0) & (cc < d.shape[1]) & (rr < d.shape[0])
+        box = np.ones((7, 7), np.uint8)
+        steep = (cv2.dilate(d, box) - cv2.erode(np.where(d > 0, d, 99).astype(np.float32), box)) / np.maximum(d, 0.1)
+        z[on[ok]] = np.where(steep[rr[ok], cc[ok]] < 0.3, d[rr[ok], cc[ok]], 0)                    # not on a depth step
+        even[on[ok]] = steep[rr[ok], cc[ok]] < 0.08
 
     r = np.einsum("nij->nji", poses[:, :3, :3] * [1, -1, -1])
     c = poses[:, :3, 3].copy()
@@ -447,7 +487,8 @@ def align(frames: Sequence[Frame], log: Log = lambda text: None) -> Aligned:
     fixed[:, :3, :3], fixed[:, :3, 3] = np.einsum("nji->nij", r2) * [1, -1, -1], c2
 
     # depth: compare with the solved detail positions
-    ratio = np.where(good & (z > 0), v[:, 2] / np.maximum(z, 1e-6), np.nan)
+    # only where the surface around it is even: next to an edge a phone measures too short
+    ratio = np.where(good & even & (z > 0), v[:, 2] / np.maximum(z, 1e-6), np.nan)
     ratio[~((ratio > 0.8) & (ratio < 1.25))] = np.nan
     base = float(np.nanmedian(ratio)) if np.isfinite(ratio).any() else 1.0
     stretch = np.zeros((len(fs), 6))
@@ -479,3 +520,133 @@ def spread(frames: Sequence[Frame], photo: Sequence[int], old: np.ndarray, new: 
     out[:, :3, 3] = old[:, :3, 3] + np.stack([np.interp(t, at, shift[:, k]) for k in range(3)], 1)
     row = np.stack([np.interp(t, at, stretch[:, k]) for k in range(6)], 1)
     return out, row
+
+
+# ---------- without photos: depth pictures against the map ----------
+
+@nb.njit(parallel=True, cache=True, fastmath=True, error_model="numpy")
+def _pull(points, node, sigma, shift, turn, pivot, table, tsdf, weight, voxel, trunc, reach, h, b, near):
+    """How far each point is from the map's surface, and which way each node (one second) would have to move."""
+    n = len(shift)
+    parts = 16
+    hh, bb = np.zeros((parts, n, 4, 4)), np.zeros((parts, n, 4))
+    hits = np.zeros((parts, 2))
+    for part in nb.prange(parts):
+        g, j = np.zeros(3), np.zeros(4)
+        for q in range(part * len(points) // parts, (part + 1) * len(points) // parts):
+            k = node[q]
+            c, s = np.cos(turn[k]), np.sin(turn[k])
+            dx, dz = points[q, 0] - pivot[k, 0], points[q, 2] - pivot[k, 2]
+            x = c * dx + s * dz + pivot[k, 0] + shift[k, 0]
+            y = points[q, 1] + shift[k, 1]
+            z = -s * dx + c * dz + pivot[k, 2] + shift[k, 2]
+            i0, i1, i2 = int(np.floor(x / voxel)), int(np.floor(y / voxel)), int(np.floor(z / voxel))
+            v, vn = _at(table, i0, i1, i2)
+            if v < 0 or weight[v, vn] < 1.0 or abs(tsdf[v, vn]) > 0.98:
+                continue
+            if not _slope(table, tsdf, weight, i0, i1, i2, tsdf[v, vn], 0.5, g):
+                continue
+            size = np.sqrt((g * g).sum())
+            if size < 0.08:
+                continue
+            d = (tsdf[v, vn] + g[0] * (x / voxel - i0 - 0.5) + g[1] * (y / voxel - i1 - 0.5) + g[2] * (z / voxel - i2 - 0.5)) / size * voxel
+            hits[part, 0] += 1
+            hits[part, 1] += abs(d) < 0.03
+            if abs(d) > reach:
+                continue
+            w = 1 / (sigma[q] * sigma[q]) / (1 + (d / (2 * sigma[q])) ** 2)
+            for a in range(3):
+                j[a] = g[a] / size
+            j[3] = j[0] * (z - pivot[k, 2] - shift[k, 2]) - j[2] * (x - pivot[k, 0] - shift[k, 0])          # turning about up
+            for a in range(4):
+                bb[part, k, a] += w * j[a] * d
+                for e in range(4):
+                    hh[part, k, a, e] += w * j[a] * j[e]
+    h[:], b[:] = 0, 0
+    for part in range(parts):
+        h += hh[part]
+        b += bb[part]
+        near[0] += hits[part, 0]
+        near[1] += hits[part, 1]
+
+
+def align_by_map(frames: Sequence[Frame], log: Log = lambda text: None, rebuilds: int = 3) -> Aligned:
+    """Corrects slow drift with the depth pictures alone: one shift and one turn per second, so that every second fits the map that
+    all of them make together, and neighbouring seconds stay together."""
+    use = [i for i, f in enumerate(frames) if f.depth]
+    poses = np.array([f.pose for f in frames])
+    same = Aligned(poses, np.tile([1.0, 0, 0, 0, 0, 0], (len(frames), 1)), 0.0, 0.0, 0, False)
+    if len(use) < 20:
+        return same
+    t = np.array([frames[i].t for i in use])
+    part = np.array([frames[i].part for i in use])
+    second = np.floor(t).astype(int) + 100000 * part
+    names, node = np.unique(second, return_inverse=True)
+    pts, own, far, pivot = [], [], [], np.zeros((len(names), 3))
+    for i, k in zip(use, node):
+        d, kd = frames[i].read_depth(), frames[i].kd
+        r, c = np.mgrid[2:d.shape[0]:4, 2:d.shape[1]:4]
+        z = d[r, c]
+        ok = (z > 0.3) & (z < 5)
+        z = z[ok]
+        q = np.stack([(c[ok] + 0.5 - kd[2]) / kd[0] * z, -(r[ok] + 0.5 - kd[3]) / kd[1] * z, -z], 1)
+        pts.append(q @ poses[i, :3, :3].T + poses[i, :3, 3])
+        own.append(np.full(len(z), k))
+        far.append(z)
+        pivot[k] = poses[i, :3, 3]
+    points, own, far = np.concatenate(pts), np.concatenate(own), np.concatenate(far)
+    sigma = 0.012 + 0.012 * far ** 2
+    n = len(names)
+    shift, turn = np.zeros((n, 3)), np.zeros(n)
+    chain = np.nonzero(np.diff(names) < 50000)[0]
+
+    def moved() -> np.ndarray:
+        out = poses.copy()
+        k = node[np.searchsorted(use, np.arange(len(frames))).clip(0, len(use) - 1)]
+        c, s = np.cos(turn[k]), np.sin(turn[k])
+        r = np.zeros((len(frames), 3, 3))
+        r[:, 0, 0], r[:, 0, 2], r[:, 1, 1], r[:, 2, 0], r[:, 2, 2] = c, s, 1, -s, c
+        out[:, :3, :3] = r @ poses[:, :3, :3]
+        out[:, :3, 3] = np.einsum("nij,nj->ni", r, poses[:, :3, 3] - pivot[k]) + pivot[k] + shift[k]
+        return out
+
+    share = []
+    for turn_no in range(rebuilds + 1):
+        now, m = moved(), LiveMap(0.05, colour=False)
+        for i in use:
+            m.add(frames[i].read_depth(), now[i], frames[i].kd)
+        for solve in range(2):
+            h, b, near = np.zeros((n, 4, 4)), np.zeros((n, 4)), np.zeros(2)
+            _pull(points, own.astype(np.int64), sigma, shift, turn, pivot, m.table, m.tsdf[:m.n], m.weight[:m.n], m.voxel, m.trunc,
+                  0.13, h, b, near)
+            if solve == 0:
+                share.append(near[1] / max(1.0, near[0]))
+            if turn_no == rebuilds:
+                break
+            big, rhs = np.zeros((4 * n, 4 * n)), b.ravel().copy()
+            for k in range(n):
+                # many points of one picture share the same error: count them as a few hundred
+                e = 300.0 / max(300.0, h[k].trace() * sigma.mean() ** 2)
+                big[4 * k:4 * k + 4, 4 * k:4 * k + 4] = e * h[k] + np.eye(4) * 1.0
+                rhs[4 * k:4 * k + 4] *= e
+            tie = np.array([1 / 0.01 ** 2] * 3 + [1 / np.radians(0.15) ** 2])
+            state = np.concatenate([shift, turn[:, None]], 1)
+            for k in chain:
+                a, c = np.arange(4 * k, 4 * k + 4), np.arange(4 * k + 4, 4 * k + 8)
+                big[a, a] += tie
+                big[c, c] += tie
+                big[a, c] -= tie
+                big[c, a] -= tie
+                e = tie * (state[k + 1] - state[k])
+                rhs[a] -= e
+                rhs[c] += e
+            big[np.arange(4), np.arange(4)] += 1e8
+            step = -np.linalg.solve(big, rhs).reshape(n, 4)
+            shift, turn = shift + step[:, :3].clip(-0.1, 0.1), turn + step[:, 3].clip(-0.05, 0.05)
+    out, move = moved(), 0.0
+    move = float(np.median(np.linalg.norm(out[:, :3, 3] - poses[:, :3, 3], axis=1)))
+    log(f"no use of the photos: positions fitted to the depth map, moved by {100 * move:.1f} cm, "
+        f"{100 * share[0]:.0f} -> {100 * share[-1]:.0f} percent of the depth within 3 cm of it")
+    if share[-1] < share[0]:
+        return same
+    return Aligned(out, same.stretch, move, 0.0, 0, True)

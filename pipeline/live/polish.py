@@ -325,11 +325,6 @@ def tiles(w: int, h: int) -> int:
     return ((w + T - 1) // T) * ((h + T - 1) // T)
 
 
-def _matrices(q: np.ndarray) -> np.ndarray:
-    from scipy.spatial.transform import Rotation
-    return Rotation.from_quat(q).as_matrix().astype(F)
-
-
 class Painter:
     """Splats that can be drawn and adjusted. rgb and photos from 0 to 1; camera frame x right, y down, z forward."""
 
@@ -396,33 +391,6 @@ class Painter:
               active, np.zeros(len(active), F))
         return order, np.add.reduceat(grad[:, :3], np.minimum(first[:-1], max(0, len(grad) - 1))) * (np.diff(first) > 0)[:, None]
 
-    def cut(self, rows: np.ndarray) -> None:
-        """Replaces splats by four smaller ones each, side by side along their two longest axes."""
-        if not len(rows):
-            return
-        r = np.array(_matrices(self.quat[rows]))
-        size = np.exp(self.logs[rows])
-        long = np.argsort(-size, axis=1)[:, :2]
-        q = np.arange(len(rows))
-        axis = [r[q, :, long[:, j]] * size[q, long[:, j], None] for j in (0, 1)]
-        logs = self.logs[rows].copy()
-        logs[q, long[:, 0]] -= 0.55
-        logs[q, long[:, 1]] -= 0.55
-        first = True
-        extra = []
-        for a, b in ((-0.6, -0.6), (0.6, -0.6), (-0.6, 0.6), (0.6, 0.6)):
-            at = self.xyz[rows] + a * axis[0] + b * axis[1]
-            if first:
-                place, first = at, False
-            else:
-                extra.append(at)
-        self.xyz[rows], self.logs[rows] = place, logs
-        self.m1[rows], self.m2[rows], self.count[rows] = 0, 0, 0
-        n = 3 * len(rows)
-        three = np.tile(rows, 3)
-        self._append(dict(xyz=np.concatenate(extra), logs=np.tile(logs, (3, 1)), quat=self.quat[three], rgb=self.rgb[three],
-                          op=self.op[three], logit=self.logit[three], free=self.free[three], tag=self.tag[three]), n)
-
     def add(self, xyz: np.ndarray, rgb: np.ndarray, size: np.ndarray, tag: np.ndarray, op: float = 0.6) -> None:
         """New round splats, free to become what the photos need."""
         n = len(xyz)
@@ -439,22 +407,14 @@ class Painter:
         for name in self.PARTS:
             setattr(self, name, getattr(self, name)[~gone])
 
-    def showing(self, w2c: np.ndarray, k: Sequence[float]) -> np.ndarray:
-        """Numbers of the splats that show in a view."""
-        return self._view(w2c, k)[6]
-
-    def part(self, rows: np.ndarray) -> "Painter":
-        """A small model of some splats only, to work on quickly. Give it back with put."""
-        q = object.__new__(Painter)
-        for name in self.PARTS:
-            setattr(q, name, getattr(self, name)[rows])
-        q.soft, q.start_up = self.soft, self.start_up
-        q._p, q._m, q._seen, q._all = np.empty((0, 7), F), np.empty((0, 6), F), {}, np.empty(0, np.int32)
-        return q
-
-    def put(self, rows: np.ndarray, q: "Painter") -> None:
-        for name in self.PARTS:
-            getattr(self, name)[rows] = getattr(q, name)
+    def where(self, which: np.ndarray, w2c: np.ndarray, k: Sequence[float]) -> np.ndarray:
+        """For every screen tile: does one of these splats show on it (at least three of them)? 1 or 0."""
+        w, h, _, _, p, _, order = self._view(w2c, k, None, np.zeros(tiles(int(k[4]), int(k[5])), bool))[:7]
+        i = order[which[order]]
+        u, v = p[i, 0], p[i, 1]
+        i = (u >= 0) & (v >= 0) & (u < w) & (v < h)
+        c = (v[i] // T).astype(int) * ((w + T - 1) // T) + (u[i] // T).astype(int)
+        return (np.bincount(c, minlength=tiles(w, h)) >= 3).astype(F)
 
     def splats(self, least: float = 0.06) -> Tuple[Dict[str, np.ndarray], np.ndarray]:
         """The result, without splats that have become invisible; and which ones were kept."""

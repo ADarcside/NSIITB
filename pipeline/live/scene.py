@@ -1,5 +1,5 @@
 """
-Namma Space: from a finished recording to a walkable scene, in about a minute, without a GPU.
+Namma Space: from a finished recording to a walkable scene, without a GPU: first version in about a minute, then a better picture.
 
     python -m pipeline.live.scene <capture folder> --site ../namma-space [--name "K-720"] [--size 6.21 3.93 2.82]
 
@@ -9,6 +9,7 @@ Namma Space: from a finished recording to a walkable scene, in about a minute, w
   4. what no picture shows is closed with grey tiles that carry orange stripes and the words NOT SEEN
   5. everything else gets its colours from the best photos (pipeline/live/paint.py)
   6. floor map, height layers, names and manifest are written; parts of the floor that were never seen are not walkable
+  7. the picture is made clean and sharp, small things last (pipeline/live/polish.py and details.py)
 """
 
 from __future__ import annotations
@@ -24,9 +25,10 @@ import cv2
 import numpy as np
 
 from pipeline import scan as sc
-from pipeline.live import paint
+from pipeline.live import details, names, paint
 from pipeline.live.align import align
 from pipeline.live.livemap import B, SPAN, LiveMap
+from pipeline.live.polish import Painter
 from pipeline.live.session import CaptureError, Frame, Session
 
 PLAIN = np.array([176, 180, 184])         # colour of made-up walls
@@ -43,7 +45,7 @@ class Shape(NamedTuple):
 
 
 def fuse(session: Session, voxel: float, far: float = 5.0) -> LiveMap:
-    m = LiveMap(voxel, far=far, colour=False)
+    m = LiveMap(voxel, far=far, colour=False, exact=True)
     for f in session.with_depth():
         d = f.read_depth()
         if d is not None:
@@ -67,12 +69,12 @@ def tiles(m: LiveMap, fit: sc.Fit, least: float) -> Shape:
     return Shape(s.xyz @ r.T + fit.matrix[:3, 3], n @ (r / fit.scale).T, ua @ r.T, va @ r.T)
 
 
-def flatten(shape: Shape, room: Sequence[float], reach: float = 0.06) -> Tuple[Shape, np.ndarray]:
+def flatten(shape: Shape, room: Sequence[float], reach: float = 0.10) -> Tuple[Shape, np.ndarray]:
     """Puts tiles that lie close to a wall, the floor or the ceiling exactly on it. Also returns which plane each is on."""
     xyz, normal, ua, va = (np.array(v) for v in shape)
     on = np.full(len(xyz), -1)
     for p, (axis, at, side) in enumerate(planes(room)):
-        near = (np.abs(xyz[:, axis] - at) < reach) & (normal[:, axis] * side > 0.75) & (on < 0)
+        near = (np.abs(xyz[:, axis] - at) < (1.5 * reach if p == 1 else reach)) & (normal[:, axis] * side > 0.75) & (on < 0)
         xyz[near, axis] = at
         for v in (ua, va):
             v[near, axis] = 0
@@ -246,8 +248,9 @@ def views_in_room(session: Session, fit: sc.Fit, most: int = 400) -> Tuple[List[
 
 
 def colour_tiles(shape: Shape, frames: List[Frame], views: paint.Views, small: List[np.ndarray]
-                 ) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
-    """SUB x SUB colours for every tile, which tiles a photo shows at all, and the brightness factor of every photo."""
+                 ) -> Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """SUB x SUB colours for every tile, which tiles a photo shows at all, the brightness factor of every photo, and the numbers of
+    the best photos of every tile."""
     shrink = max(1.0, float(views.k[:, 4:].max()) / 256)
     wide, tall = (int(np.ceil(v / shrink)) for v in views.k[:, 4:].max(0))
     half = 0.5 * float(np.median(np.linalg.norm(shape.ua, axis=1)))
@@ -268,7 +271,7 @@ def colour_tiles(shape: Shape, frames: List[Frame], views: paint.Views, small: L
     gain = paint.even_out(best[rows], look, len(frames))
 
     colour, total = np.zeros((n, paint.SUB, paint.SUB, 3), np.float32), np.zeros(n, np.float32)
-    weight = (score / np.maximum(score[:, :1], 1e-9)) ** 6
+    weight = (score / np.maximum(score[:, :1], 1e-9)) ** 12            # almost only the best photo: blending blurs
     for f, frame in enumerate(frames):
         q, j = np.nonzero(best == f)
         if len(q):
@@ -276,7 +279,7 @@ def colour_tiles(shape: Shape, frames: List[Frame], views: paint.Views, small: L
                          weight[q, j].astype(np.float32), colour, total)
     seen = total > 0
     colour[seen] /= total[seen, None, None, None]
-    return colour, seen, gain
+    return colour, seen, gain, best
 
 
 def to_splats(shape: Shape, colour: np.ndarray, limit: float, spread: float = 0.62, thin: float = 0.003,
@@ -341,9 +344,35 @@ def unknown_floor(m: LiveMap, fit: sc.Fit, room: Sequence[float], least: float, 
     return np.stack([gx[blind], gz[blind]], 1)
 
 
+def agreeing(shape: Shape, frames: List[Frame], views: paint.Views, small: List[np.ndarray], gain: np.ndarray, best: np.ndarray
+             ) -> np.ndarray:
+    """For tiles that were not measured but show in photos: True if three photos from different spots show the same colour there.
+    Then the wall is really where it was drawn. If they differ, something else is there, and the tile stays NOT SEEN."""
+    n, three = len(shape.xyz), (best >= 0).all(1)
+    look, spot = np.zeros((n, paint.KEEP, 3)), np.zeros((n, paint.KEEP, 3))
+    for f, img in enumerate(small):
+        q, j = np.nonzero((best == f) & three[:, None])
+        if len(q):
+            p = np.c_[shape.xyz[q], np.ones(len(q))] @ views.w2c[f].T
+            u = (p[:, 0] / p[:, 2] * views.k[f, 0] + views.k[f, 2]) / views.k[f, 4] * img.shape[1] - 0.5
+            v = (p[:, 1] / p[:, 2] * views.k[f, 1] + views.k[f, 3]) / views.k[f, 5] * img.shape[0] - 0.5
+            look[q, j] = cv2.remap(img, u.astype(np.float32), v.astype(np.float32), cv2.INTER_LINEAR,
+                                   borderMode=cv2.BORDER_REPLICATE).reshape(-1, 3) * gain[f]
+            spot[q, j] = -views.w2c[f][:, :3].T @ views.w2c[f][:, 3]
+    return three & (np.ptp(look, axis=1).max(1) < 22) & (np.linalg.norm(np.ptp(spot, axis=1), axis=1) > 0.5)
+
+
+def splats_in_room(p: sc.Splats, stretch: np.ndarray) -> sc.Splats:
+    return dict(p, xyz=p["xyz"] * stretch, size=p["size"] * float(np.prod(stretch) ** (1 / 3)))
+
+
 def build(session: Session, site: Union[str, Path], name: Optional[str] = None, size: Optional[Sequence[float]] = None,
-          kind: str = "Room", budget: int = 1_200_000, exact: bool = True, log: Log = print,
-          keep_state: Optional[Dict[str, Any]] = None) -> Path:
+          kind: str = "Room", budget: int = 1_200_000, exact: bool = True, polish: float = 6, seconds: float = 600,
+          log: Log = print, ready: Callable[[Path], None] = lambda out: None, keep_state: Optional[Dict[str, Any]] = None) -> Path:
+    """Writes the scene as soon as it can be walked in (ready is called), then makes the picture better and writes it again.
+
+    exact    put the photos exactly in place first; polish  how often to go through all photos afterwards (0: not at all)
+    """
     t0 = time.time()
     name, size = name or session.name, size or session.size
 
@@ -355,59 +384,121 @@ def build(session: Session, site: Union[str, Path], name: Optional[str] = None, 
         fixed = align(placed, say)
         if fixed.ok:
             session.frames = [f._replace(pose=p, stretch=c) for f, p, c in zip(placed, fixed.poses, fixed.stretch)]
-    coarse = fuse(session, 0.05)
-    s = coarse.surface(1.0)
-    fit = sc.solve(dict(xyz=s.xyz.astype(float), alpha=np.ones(len(s.xyz)), rgb=np.full((len(s.xyz), 3), 0.5)), size,
+
+    # surface
+    m = fuse(session, 0.05)
+    s, least = m.surface(0.6), 0.6
+    fit = sc.solve(dict(xyz=s.xyz.astype(float), alpha=np.ones(len(s.xyz)), rgb=np.full((len(s.xyz), 3), 0.5)),
                    up=np.array([0.0, 1, 0]))
-    room = [float(v) for v in (size if size and fit.wrong is None else fit.found)]
-    say("measured {:.2f} x {:.2f} x {:.2f} m".format(*fit.found))
+    room = [float(v) for v in fit.found]
+    say("measured {:.2f} x {:.2f} x {:.2f} m".format(*room))
+    stretch, note = to_tape(room, size)
+    if note:
+        say(note)
+    stretch = stretch[[0, 2, 1]]                                       # length, width, height to x, y, z
     volume = room[0] * room[1] * room[2]
     voxel = 0.025 if volume < 160 else 0.035 if volume < 600 else 0.05
-    m = coarse if voxel == 0.05 else fuse(session, voxel / fit.scale)
-    del coarse
-    least = 1.0
+    if voxel < 0.05:
+        m = fuse(session, voxel)
     shape, on = flatten(tiles(m, fit, least), room)
     keep = drop_specks(shape, on, voxel)
     inside = (np.abs(shape.xyz[:, 0]) < room[0] / 2 + 1.5) & (np.abs(shape.xyz[:, 2]) < room[1] / 2 + 1.5)
     keep &= inside & (shape.xyz[:, 1] > -0.3) & (shape.xyz[:, 1] < room[2] + 0.3)
     shape, on = fill_gaps(Shape(*(v[keep] for v in shape)), on[keep], room, voxel)
-    state = room_state(m, fit, shape, room, least)
-    extra = close_walls(shape, on, room, m, fit, least, state)
+    extra = close_walls(shape, on, room, m, fit, least, room_state(m, fit, shape, room, least))
     blind = unknown_floor(m, fit, room, least)
     say(f"surface ready: {len(shape.xyz):,} tiles, {len(extra.xyz):,} more to close walls")
 
+    # colours
     whole = Shape(*(np.concatenate([a, b]) for a, b in zip(shape, extra)))
     made_up = np.arange(len(whole.xyz)) >= len(shape.xyz)
     frames, views, small = views_in_room(session, fit)
-    colour, seen, gain = colour_tiles(whole, frames, views, small)
-    plain = ~seen & made_up
-    colour[plain] = mark(Shape(*(v[plain] for v in whole)))
+    colour, seen, gain, best = colour_tiles(whole, frames, views, small)
+    unseen = made_up.copy()
+    unseen[made_up] = ~agreeing(Shape(*(v[made_up] for v in whole)), frames, views, small, gain, best[made_up])
+    colour[unseen] = mark(Shape(*(v[unseen] for v in whole)))
     bare = ~seen & ~made_up                                            # measured, but no photo shows it: colour of the nearest
     if bare.any() and seen.any():
         from scipy.spatial import cKDTree
         near = cKDTree(whole.xyz[seen]).query(whole.xyz[bare], workers=-1)[1]
         colour[bare] = colour[seen].mean((1, 2))[near][:, None, None]
     say(f"colours taken from {len(frames)} photos")
-
     if keep_state is not None:
-        keep_state.update(whole=whole, colour=colour, plain=plain, made_up=made_up, frames=frames, views=views, gain=gain, room=room, fit=fit)
-    limit = 7.0
-    full = to_splats(whole, colour, limit)
+        keep_state.update(whole=whole, colour=colour, plain=unseen, made_up=made_up, frames=frames, views=views, gain=gain, room=room, fit=fit)
+
+    # first version
+    real, limit = Shape(*(v[~unseen] for v in whole)), 7.0
+    full = to_splats(real, colour[~unseen], limit)
     while len(full["xyz"]) > budget and limit < 60:
         limit *= 1.25
-        full = to_splats(whole, colour, limit)
-    lite = to_splats(whole, colour, 1e9)
-    world, alpha = sc.fill_in(full, np.eye(4), 1.0, room)
-    fmap = sc.floor_map(world, alpha, room, blind)
-    off = [100 * (f / r - 1) for f, r in zip(fit.found, room)]
-    out = sc.write_scene(site, sc.make_id(name, str(session.info.get("capture_id", session.folder.name))), name, kind, full,
+        full = to_splats(real, colour[~unseen], limit)
+    signs = to_splats(Shape(*(v[unseen] for v in whole)), colour[unseen], limit)
+    lite = splats_in_room(to_splats(whole, colour, 1e9), stretch)
+    final = [float(a * b) for a, b in zip(room, stretch[[0, 2, 1]])]
+    first = splats_in_room(together(full, signs), stretch)
+    world, alpha = sc.fill_in(first, np.eye(4), 1.0, final)
+    fmap = sc.floor_map(world, alpha, final, blind * stretch[[0, 2]])
+    things = names.find(shape.xyz, shape.normal, room, voxel)
+    to_room = np.diag([*stretch, 1.0]) @ fit.matrix
+    marks = [dict(m_, position=(to_room @ [*m_["position"], 1.0])[:3].tolist()) for m_ in session.marks()]
+    for t in things:
+        t.update(x=t["x"] * stretch[0], z=t["z"] * stretch[2], y0=t["y0"] * stretch[1], y1=t["y1"] * stretch[1])
+    off = [100 * (f / r - 1) for f, r in zip(fit.found, final)]
+    out = sc.write_scene(site, sc.make_id(name, str(session.info.get("capture_id", session.folder.name))), name, kind, first,
                          sc.Fit(np.eye(4), 1.0, fit.found, fit.floor_rms, fit.wrong, fit.note), fmap, lite=lite,
-                         size_error_pct=max(map(abs, off)))
-    (out / "capture_to_room.json").write_text(json.dumps([[round(float(v), 7) for v in row] for row in fit.matrix]))
-    say(f"{name}: {len(full['xyz']):,} splats, walkable {fmap.meta['grid_free_m2']} m2, {out.name}")
-    if fit.note:
-        say(fit.note)
+                         pois=names.as_places(things, marks), size_error_pct=max(map(abs, off)))
+    report = dict(name=name, option=session.option, size_m=[round(v, 3) for v in final], measured_m=[round(v, 3) for v in room], note=note,
+                  not_seen_m2=round(float(unseen.sum() * 0.05 ** 2), 1), walkable_m2=fmap.meta["grid_free_m2"], things=things,
+                  capture_to_room=np.round(to_room, 7).tolist(), first_after_s=round(time.time() - t0, 1))
+    save = lambda: (out / "build.json").write_text(json.dumps(report, indent=1, ensure_ascii=False), encoding="utf-8")
+    save()
+    say(f"{name}: ready to walk, {len(first['xyz']):,} splats, walkable {fmap.meta['grid_free_m2']} m2, "
+        + (", ".join(t["name"] for t in things) or "nothing named") + f" ({out.name})")
+    ready(out)
+
+    # better picture
+    if polish > 0 and len(frames) >= 12:
+        photos = details.Photos([f.read_image() for f in frames], gain, views.w2c, views.k, views.sharp)
+        free = np.ones(len(full["xyz"]), np.float32)
+        for axis, at, _ in planes(room):                               # walls, floor and ceiling stay flat
+            free[np.abs(full["xyz"][:, axis] - at) < 0.006] = 0.15
+        painter = Painter(full, free)
+
+        def depth(i: int) -> Optional[np.ndarray]:
+            d = frames[i].read_depth()
+            return None if d is None else d * fit.scale
+        groups = details.improve(painter, photos, depth, polish, seconds, log=say)
+        better = splats_in_room(together(painter.splats()[0], signs), stretch)
+        sc.replace_splats(out, better)
+        report.update(details=[dict(kind=g.kind, low=np.round(g.low * stretch, 3).tolist(), high=np.round(g.high * stretch, 3).tolist(),
+                                    wrong=round(g.wrong, 4)) for g in groups], done_after_s=round(time.time() - t0, 1))
+        save()
+        say(f"{name}: picture finished, {len(better['xyz']):,} splats")
     return out
+
+
+def together(a: sc.Splats, b: sc.Splats) -> sc.Splats:
+    return {k: np.concatenate([a[k], b[k]]) for k in ("xyz", "alpha", "f0", "rgb", "size", "quat")}
+
+
+def to_tape(room: Sequence[float], size: Optional[Sequence[float]]) -> Tuple[np.ndarray, str]:
+    """How much to stretch each side (length, width, height) so that the room has the size from the tape. The recording is only
+    corrected where both agree within 5 percent, or where all sides are off by the same share."""
+    if not size:
+        return np.ones(3), ""
+    given = np.array(size, float)
+    if (given[0] < given[1]) != (room[0] < room[1]) and abs(room[0] / room[1] - 1) > 0.05:
+        given = given[[1, 0, 2]]                                       # length and width swapped
+    ratio = given / np.array(room, float)
+    if np.ptp(np.log(ratio)) < 0.04:
+        return ratio, ""
+    fits = np.abs(ratio - 1) < 0.05
+    if fits.all():
+        return ratio, ""
+    names = [n for n, ok in zip(("length", "width", "height"), fits) if not ok]
+    note = "Check the " + " and the ".join(names) + ": measured " + ", ".join(
+        f"{r:.2f} m, given {g:.2f} m" for r, g, ok in zip(room, given, fits) if not ok) + ". The measured value is used."
+    return np.where(fits, ratio, float(np.mean(ratio[fits])) if fits.any() else 1.0), note
 
 
 def main(argv: Optional[List[str]] = None) -> int:
@@ -417,10 +508,10 @@ def main(argv: Optional[List[str]] = None) -> int:
     ap.add_argument("--name")
     ap.add_argument("--kind", default="Room")
     ap.add_argument("--size", type=float, nargs=3, metavar=("L", "W", "H"))
-    ap.add_argument("--quick", action="store_true", help="skip putting the photos exactly in place (a minute faster, less sharp)")
+    ap.add_argument("--quick", action="store_true", help="only the first version: skip exact placing and the better picture")
     a = ap.parse_args(argv)
     try:
-        build(Session(a.capture), a.site, a.name, a.size, a.kind, exact=not a.quick)
+        build(Session(a.capture), a.site, a.name, a.size, a.kind, exact=not a.quick, polish=0 if a.quick else 6)
     except (CaptureError, sc.ScanError) as e:
         print(e, file=sys.stderr)
         return 1

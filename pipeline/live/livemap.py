@@ -33,7 +33,7 @@ class Surface(NamedTuple):
 
 
 @nb.njit(cache=True, fastmath=True)
-def _judge(z: np.ndarray, fx: float, fy: float, cx: float, cy: float, near: float, far: float):
+def _judge(z: np.ndarray, fx: float, fy: float, cx: float, cy: float, near: float, far: float, exact: bool):
     """Per pixel: trust (0 = do not use) and how squarely the camera looks at the surface (cosine)."""
     h, w = z.shape
     trust = np.zeros((h, w), np.float32)
@@ -44,10 +44,12 @@ def _judge(z: np.ndarray, fx: float, fy: float, cx: float, cy: float, near: floa
             d = z[r, c]
             if not (near < d < far):
                 continue
+            # phone depth gets worse with the square of the distance; while filming, far walls still have to count soon
+            close = (0.037 / (0.01 + 0.012 * d * d)) ** 2 if exact else min(1.0, (1.5 / d) ** 2)
             r0, r1, c0, c1 = max(r - s, 0), min(r + s, h - 1), max(c - s, 0), min(c + s, w - 1)
             a, b, e, f = z[r, c0], z[r, c1], z[r0, c], z[r1, c]
             if a <= 0 or b <= 0 or e <= 0 or f <= 0:
-                trust[r, c] = 0.3 * min(1.0, (1.5 / d) ** 2)
+                trust[r, c] = 0.3 * close
                 square[r, c] = 0.5
                 continue
             # two edge directions of the surface at this pixel, camera frame (x right, y down, z forward)
@@ -59,7 +61,7 @@ def _judge(z: np.ndarray, fx: float, fy: float, cx: float, cy: float, near: floa
             if cos < 0.12:                                             # a depth step or a surface seen edge-on
                 continue
             square[r, c] = cos
-            trust[r, c] = min(1.0, 2.5 * cos) * min(1.0, (1.5 / d) ** 2)
+            trust[r, c] = min(1.0, 2.5 * cos) * close
     return trust, square
 
 
@@ -235,9 +237,9 @@ class LiveMap:
     """Grows with every picture. voxel 0.05 m while filming, finer when the scene is made."""
 
     def __init__(self, voxel: float = 0.05, trunc: Optional[float] = None, near: float = 0.25, far: float = 5.0,
-                 view_bins: int = 12, colour: bool = True) -> None:
+                 view_bins: int = 12, colour: bool = True, exact: bool = False) -> None:
         self.voxel, self.trunc, self.near, self.far = voxel, trunc or 3 * voxel, near, far
-        self.bins, self.colour = view_bins, colour          # without colour: less memory, for the scene builder
+        self.bins, self.colour, self.exact = view_bins, colour, exact         # the scene builder: no colour, exact
         self.table = np.full(SPAN, -1, np.int32)
         self.n = 0
         self._grow(64)
@@ -265,7 +267,7 @@ class LiveMap:
         z[depth <= 0] = 0
         pose = np.ascontiguousarray(pose, np.float64)
         kd4 = np.array(kd[:4], np.float64)
-        trust, square = _judge(z, *kd4, self.near, self.far)
+        trust, square = _judge(z, *kd4, self.near, self.far, self.exact)
         stride = max(1, min(z.shape) // 40)
         new = _touch(z, trust, pose, *kd4, self.voxel, self.trunc, self.table, stride)
         if new:

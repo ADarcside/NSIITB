@@ -10,8 +10,8 @@ differ, or that carry fine structure, are collected in 3D, joined into groups an
     thing   small and solid: bottles, books, shoes, a fan
     edge    where larger surfaces meet or end
 
-Each group then gets its own steps, on cut-outs of the photos that show it best, at full size, in proportion to how wrong it
-still looks. Groups get finer splats, and new ones where the photos show something that the model lacks.
+The second round works only on the parts of the photos that show such a group, at full size instead of half, and there on the two
+thirds that still look worst. New splats are added where the photos show something that the model lacks.
 """
 
 from __future__ import annotations
@@ -145,46 +145,6 @@ def pieces(cells: np.ndarray, longest: int) -> List[np.ndarray]:
     return pieces(cells[cut], longest) + pieces(cells[~cut], longest)
 
 
-def best_photos(g: Group, photos: Photos, use: Sequence[int], count: int = 10) -> List[Tuple[int, Tuple[int, int, int, int]]]:
-    """Photos that show a group large and sharp, each with the cut-out around it."""
-    corner = np.array([[g.low[0] if a else g.high[0], g.low[1] if b else g.high[1], g.low[2] if c else g.high[2]]
-                       for a in (0, 1) for b in (0, 1) for c in (0, 1)])
-    out = []
-    for i in use:
-        q = np.c_[corner, np.ones(8)] @ photos.w2c[i].T
-        if q[:, 2].min() < 0.25:
-            continue
-        k = photos.k[i]
-        u, v = q[:, 0] / q[:, 2] * k[0] + k[2], q[:, 1] / q[:, 2] * k[1] + k[3]
-        full = max(1.0, (u.max() - u.min()) * (v.max() - v.min()))
-        x0, x1, y0, y1 = max(0, u.min() - 24), min(k[4], u.max() + 24), max(0, v.min() - 24), min(k[5], v.max() + 24)
-        if x1 - x0 < 32 or y1 - y0 < 32:
-            continue
-        inside = max(0.0, min(k[4], u.max()) - max(0, u.min())) * max(0.0, min(k[5], v.max()) - max(0, v.min())) / full
-        if inside < 0.35:
-            continue
-        out.append((inside * min(1.0, full / 30000) ** 0.5 * photos.sharp[i], i, (int(x0), int(y0), int(np.ceil(x1)), int(np.ceil(y1)))))
-    out.sort(key=lambda t: -t[0])
-    return [(i, box) for _, i, box in out[:count]]
-
-
-def finer(p: Painter, photos: Photos, groups: Sequence[Group], views: Sequence[Sequence[Tuple[int, Tuple[int, int, int, int]]]],
-          budget: int) -> int:
-    """Cuts splats of a group that are larger than two pixels in the photo that shows it best."""
-    limit = np.zeros(len(groups) + 1)
-    for j, (g, v) in enumerate(zip(groups, views)):
-        if v:
-            i = v[0][0]
-            d = float(photos.w2c[i][2] @ [*(g.low + g.high) / 2, 1])
-            limit[j + 1] = 1.6 * d / photos.k[i, 0]
-    big = np.sort(p.logs, axis=1)[:, 1]                                # middle axis: size along the surface
-    rows = np.nonzero((p.tag > 0) & (np.exp(big) > np.maximum(limit[p.tag], 0.0015)) & (limit[p.tag] > 0) & (p.op > 0.3))[0]
-    if len(rows) * 3 > budget:
-        rows = rows[np.argsort(-big[rows])[:budget // 3]]
-    p.cut(rows)
-    return len(rows)
-
-
 def missing(p: Painter, photos: Photos, depth: Callable[[int], Optional[np.ndarray]], use: Sequence[int], step: int = 3) -> int:
     """New splats where the model leaves a hole or is clearly wrong in front, placed at the measured depth."""
     xyz, rgb, size = [], [], []
@@ -214,65 +174,59 @@ def missing(p: Painter, photos: Photos, depth: Callable[[int], Optional[np.ndarr
     return len(xyz)
 
 
-def work_on(p: Painter, photos: Photos, views: Sequence[Tuple[int, Tuple[int, int, int, int]]], rng: np.random.Generator,
-            rate: float, rounds: int = 3) -> int:
-    """Some steps on one group: only the splats that show in its cut-outs are loaded, so a step takes a few milliseconds."""
-    cut = [(i, *photos.cutout(i, *box)) for i, box in views]
-    rows = np.unique(np.concatenate([p.showing(photos.w2c[i], k) for i, _, k in cut]))
-    q = p.part(rows)
-    for r in range(rounds):
-        for c in rng.permutation(len(cut)):
-            i, im, k = cut[c]
-            q.step(im, photos.w2c[i], k, rates(rate, rate), sharpness=1.0, name=int(c))
-    p.put(rows, q)
-    return rounds * len(cut)
+def improve(p: Painter, photos: Photos, depth: Callable[[int], Optional[np.ndarray]] = lambda i: None, rounds: float = 6,
+            seconds: float = 600, hold: Sequence[int] = (), log: Log = lambda text: None, seed: int = 0) -> List[Group]:
+    """The whole way: the room first, on photos of half size; then only the screen tiles that show details, at full size.
+    rounds: how often the first part goes through all photos. seconds: stop in time, whatever is reached."""
+    rng, t0 = np.random.default_rng(seed), time.time()
+    good = np.setdiff1d(np.nonzero(photos.sharp >= np.percentile(photos.sharp, 12))[0], np.asarray(hold, int))
+    bag: List[int] = []
 
+    def pick() -> int:
+        if not bag:
+            bag.extend(int(i) for i in rng.permutation(good))
+        return bag.pop()
 
-def improve(p: Painter, photos: Photos, depth: Callable[[int], Optional[np.ndarray]] = lambda i: None, seconds: float = 120,
-            most: int = 1_600_000, hold: Sequence[int] = (), log: Log = lambda text: None, seed: int = 0) -> List[Group]:
-    """The whole way: the room first, then its details. Stops when the time is used up."""
-    rng = np.random.default_rng(seed)
-    sharp = photos.sharp
-    good = np.setdiff1d(np.nonzero(sharp >= np.percentile(sharp, 12))[0], np.asarray(hold, int))
-    t0, order = time.time(), []
-    part = lambda: (time.time() - t0) / seconds
+    def room(steps: int, r: Tuple[float, float], move: Tuple[float, float], until: float) -> int:
+        """Whole photos; step sizes fall from the first to the second value."""
+        for n in range(steps):
+            q = max(n / steps, (time.time() - t0) / (until * seconds))
+            if q >= 1:
+                return n
+            i = pick()
+            p.step(photos.small(i), photos.w2c[i], photos.half_k[i], rates(move[0] * (move[1] / move[0]) ** q, r[0] * (r[1] / r[0]) ** q), name=i)
+        return steps
 
-    def room(until: float, a: float, b: float) -> int:
-        """Steps on whole photos at half size; the step size falls from a to b."""
-        nonlocal order
-        start, count = part(), 0
-        while part() < until:
-            if not order:
-                order = list(rng.permutation(good))
-            i = order.pop()
-            q = min(1.0, (part() - start) / max(1e-6, until - start))
-            r = a * (b / a) ** q
-            p.step(photos.small(i), photos.w2c[i], photos.half_k[i], rates(r, r), name=i)
-            count += 1
-        return count
-
-    n = room(0.12, 1.6, 1.4)
+    steps = int(np.clip(rounds * len(good), 300, 2200))
+    n = room(steps // 8, (1.6, 1.5), (1.0, 0.8), 0.1)
     new = missing(p, photos, depth, good[::max(1, len(good) // 40)])
-    n += room(0.50, 1.4, 0.7)
+    n += room(steps - steps // 8, (1.5, 0.5), (0.8, 0.1), 0.65)
     p.drop((p.op < 0.05) & (p.free >= 0))
     log(f"whole room: {n} steps, {new:,} splats added in holes")
 
-    look = good[::max(1, len(good) // 45)]
-    groups = find(p, photos, look)
+    groups = find(p, photos, good[::max(1, len(good) // 45)])
     if groups:
-        views = [best_photos(g, photos, good) for g in groups]
-        cut = finer(p, photos, groups, views, max(0, most - len(p.xyz)))
-        weight = np.array([g.share * bool(v) for g, v in zip(groups, views)])
-        if weight.sum() > 0:
-            weight = np.sqrt(weight / weight.sum())
-            weight /= weight.sum()
-            start, m = part(), 0
-            while part() < 0.93:
-                j = int(rng.choice(len(groups), p=weight))
-                m += work_on(p, photos, views[j], rng, 1.2 * 0.25 ** min(1.0, (part() - start) / (0.93 - start)))
-            count = {k: sum(g.kind == k for g in groups) for k in KINDS}
-            log(f"details: {len(groups)} groups (" + ", ".join(f"{v} {k}s" for k, v in count.items() if v)
-                + f"), {cut:,} splats made finer, {m} steps on cut-outs")
-    room(1.0, 0.35, 0.2)                                               # settle everything together
+        last: Dict[int, np.ndarray] = {}
+        m, want = 0, steps // 3
+        for m in range(want):
+            q = max(m / want, ((time.time() - t0) / seconds - 0.65) / 0.27)
+            if q >= 1:
+                break
+            i = pick()
+            k = photos.k[i]
+            w, h = int(k[4]), int(k[5])
+            if i not in last:
+                last[i] = p.where(p.tag > 0, photos.w2c[i], k)
+            shows = last[i] > 0
+            if not shows.any():
+                continue
+            active = shows & (last[i] >= np.quantile(last[i][shows], 0.35))                    # the two thirds that look worst
+            loss = p.step(photos.cutout(i, 0, 0, w, h)[0], photos.w2c[i], k, rates(0.3 * 0.3 ** q, 0.8 * 0.4 ** q), sharpness=1.0,
+                          name=-1 - i, active=active)
+            last[i] = np.where(active, np.maximum(loss, 1e-6), last[i])
+        kinds = {k: sum(g.kind == k for g in groups) for k in KINDS}
+        log(f"details: {len(groups)} groups (" + ", ".join(f"{v} {k}s" for k, v in kinds.items() if v)
+            + f"), {m + 1} steps on them")
+    room(steps // 15, (0.25, 0.2), (0.05, 0.05), 1.0)                    # settle everything together
     p.drop((p.op < 0.05) & (p.free >= 0))
     return groups
