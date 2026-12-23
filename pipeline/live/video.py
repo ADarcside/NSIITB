@@ -203,19 +203,20 @@ def straighten(normal: np.ndarray) -> np.ndarray:
 # ---------- all together ----------
 
 def convert(film: Union[str, Path], folder: Path, name: str, size: Optional[Sequence[float]] = None, log: Log = lambda text: None,
-            ready: Callable[[List[Picture]], None] = lambda pics: None) -> Session:
+            ready: Callable[[List[Picture]], None] = lambda pics: None, capture_id: Optional[str] = None) -> Session:
     """Makes a capture folder from a film. ready is called with the pictures, before the long work starts."""
     work = folder / "film"
     pics = pictures(film, work, log)
     if not pics:
         raise CaptureError("There are no pictures in this film")
     ready(pics)
-    out = to_capture(pics, follow([p.file for p in pics], log=log), folder, name, size, "film " + Path(film).name, log)
+    out = to_capture(pics, follow([p.file for p in pics], log=log), folder, name, size, "film " + Path(film).name, log, capture_id)
     shutil.rmtree(work, ignore_errors=True)
     return out
 
 
-def to_capture(pics: Sequence[Picture], track: Track, folder: Path, name: str, size: Optional[Sequence[float]], source: str, log: Log) -> Session:
+def to_capture(pics: Sequence[Picture], track: Track, folder: Path, name: str, size: Optional[Sequence[float]], source: str, log: Log,
+               capture_id: Optional[str] = None) -> Session:
     if track.placed.sum() < 12 or len(track.points) < 300:
         raise CaptureError("The film is too short, too dark or too shaken to measure the room")
     photos = [p.file for p in pics]
@@ -243,7 +244,7 @@ def to_capture(pics: Sequence[Picture], track: Track, folder: Path, name: str, s
     log("scale changed by {:+.1f} percent, turned by {:.1f} degrees".format(
         100 * (grow - 1), np.degrees(np.arccos(np.clip(level[1, 1], -1, 1)))))
 
-    writer = Writer(folder, "video", name, size, source, solved=True, bend=round(track.bend, 5),
+    writer = Writer(folder, "video", name, size, source, capture_id, solved=True, bend=round(track.bend, 5),
                     film_seconds=round(pics[-1].t, 1), placed_share=round(float(track.placed.mean()), 3))
     h, w = read_picture(photos[0]).shape[:2]
     for i in np.nonzero(track.placed)[0].tolist():

@@ -21,13 +21,16 @@ from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional
 
 from pipeline.live.session import CaptureError, Session, new_id, unpack, write_whole
-from pipeline.scan import ScanError, plain_output
+from pipeline.scan import ScanError, make_id, plain_output
 
 ROOT = Path(__file__).resolve().parents[2]
 SILENT = 90.0                             # seconds without a sign of life: the job was stopped (the very first run is slow)
 
 # what a log line means for the operator, and how far the work is
 STEPS = (
+    ("pictures from", 8, "Finding where the camera was"),
+    ("photos placed", 24, "Measuring depth from the film"),
+    ("percent of it confirmed", 40, "Measuring the room"),
     ("photo pairs match", 30, "Placing the photos"),
     ("depth within", 38, "Measuring the room"),
     ("measured", 42, "Building walls and floor"),
@@ -44,7 +47,7 @@ class State:
     def __init__(self, folder: Path) -> None:
         self.folder, self.path = folder, folder / "job.json"
         self.data: Dict[str, Any] = json.loads(self.path.read_text(encoding="utf-8"))
-        self.lock, self.live = threading.Lock(), True
+        self.lock, self.live, self.sketch = threading.Lock(), True, False
         self.set(state="running", text="Starting", percent=1, pid=os.getpid())
         threading.Thread(target=self._beat, daemon=True).start()
 
@@ -64,10 +67,13 @@ class State:
         for word, percent, meaning in STEPS:
             if word in text:
                 busy = self.data.get("state") == "ready"
-                self.set(percent=percent, text="Ready. The picture is getting sharper" if busy else meaning)
+                self.set(percent=max(percent, self.data.get("percent", 0)), text="Ready. The picture is getting sharper" if busy and not self.sketch
+                         else f"The sketch is ready. {meaning}" if self.sketch else meaning)
 
-    def ready(self, scene: Path) -> None:
-        self.set(state="ready", scene=scene.name, percent=52, text="Ready. The picture is getting sharper")
+    def ready(self, scene: Path, sketch: bool = False) -> None:
+        self.sketch = sketch
+        self.set(state="ready", scene=scene.name, percent=self.data["percent"] if sketch else max(52, self.data["percent"]),
+                 text="The sketch is ready. The room is being measured" if sketch else "Ready. The picture is getting sharper")
 
     def end(self, **more: Any) -> None:
         self.live = False
@@ -123,6 +129,29 @@ def recording(state: State, site: Path, name: str, file: str, size: Optional[Lis
     return capture(state, site, name, str(folder), size)
 
 
+def video(state: State, site: Path, name: str, file: str, size: Optional[List[float]] = None, **_: Any) -> Path:
+    """A film: first a sketch, then the measured room under the same address, if the film allows it."""
+    from pipeline.live import sketch
+    from pipeline.live.scene import build
+    from pipeline.live.video import convert
+    capture_id = new_id()
+    drawn: List[Path] = []
+
+    def ready(pics: List[Any]) -> None:
+        drawn.append(sketch.write([p.file for p in pics], site, make_id(name, capture_id), name, size))
+        state.ready(drawn[0], sketch=True)
+    state.set(text="Taking pictures out of the film", percent=3)
+    folder = Path(state.data["data"]) / "captures" / capture_id
+    try:
+        session = convert(file, folder, name, size, state.say, ready, capture_id)
+        return build(session, site, name, size, log=state.say, ready=state.ready)
+    except (CaptureError, ScanError) as e:
+        if drawn and state.sketch:
+            note = drawn[0] / "build.json"
+            write_whole(note, json.dumps(dict(json.loads(note.read_text(encoding="utf-8")), note=f"{e}. This sketch stays."), indent=1, ensure_ascii=False))
+        raise
+
+
 def scan(state: State, site: Path, name: str, file: str, size: Optional[List[float]] = None, up: str = "auto", flip: bool = False,
          **_: Any) -> Path:
     from pipeline.tools.import_scan import import_scan
@@ -130,7 +159,7 @@ def scan(state: State, site: Path, name: str, file: str, size: Optional[List[flo
     return import_scan(Path(file), site, name, size=size, up=up, flip=flip)
 
 
-KINDS: Dict[str, Callable[..., Path]] = dict(capture=capture, recording=recording, scan=scan)
+KINDS: Dict[str, Callable[..., Path]] = dict(capture=capture, recording=recording, video=video, scan=scan)
 
 
 def main(argv: Optional[List[str]] = None) -> int:

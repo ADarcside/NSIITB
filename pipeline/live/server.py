@@ -466,8 +466,10 @@ class PhoneSide(Side):
             return self.answer(dict(ok=True))
         if path == "/done":
             return self.answer(p.done(self.json()))
-        if path == "/video":
-            return self.answer(self.upload(q))
+        if path == "/video":                                           # a film for one room: work on it at once
+            got = self.upload(q)
+            size = clean_size([float(v) for v in re.findall(r"\d+(?:\.\d+)?", q.get("size", ""))])
+            return self.answer(dict(job=jobs.start(p.data, p.site, "video", clean_name(q.get("room")), file=str(p.data / "files" / got["file"]), size=size)))
         raise Bad(404, "not found")
 
 

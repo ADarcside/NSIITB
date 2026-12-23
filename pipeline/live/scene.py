@@ -452,6 +452,12 @@ def build(session: Session, site: Union[str, Path], name: Optional[str] = None, 
     for t in things:
         t.update(x=t["x"] * stretch[0], z=t["z"] * stretch[2], y0=t["y0"] * stretch[1], y1=t["y1"] * stretch[1])
     off = [100 * (f / r - 1) for f, r in zip(fit.found, final)]
+    if session.option == "video":
+        share = float(session.info.get("placed_share") or 1)
+        note = " ".join(filter(None, [
+            note, "" if size else "No size was given, so the scale is only a guess: set one true length on the Fix page.",
+            f"Only {100 * share:.0f} percent of the film could be used." if share < 0.7 else "",
+            f"The sides differ by up to {max(map(abs, off)):.0f} percent from the sizes you gave, so distances may too." if size and max(map(abs, off)) > 3 and not note else ""]))
     out = sc.write_scene(site, sc.make_id(name, str(session.info.get("capture_id", session.folder.name))), name, kind, first,
                          sc.Fit(np.eye(4), 1.0, fit.found, fit.floor_rms, fit.wrong, fit.note), fmap, lite=lite,
                          pois=names.as_places(things, marks), size_error_pct=max(map(abs, off)))

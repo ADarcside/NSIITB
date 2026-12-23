@@ -24,17 +24,15 @@ async function home() {
   const all = await store.rooms(), waiting = all.filter(r => !r.job), name = `Room ${all.length + 1}`;
   const size = ['Length', 'Width', 'Height'].map(t => el('input', { type: 'number', inputMode: 'decimal', step: '0.01', min: '1', max: '200', placeholder: 'm', ariaLabel: `${t} in metres` }));
   const box = el('details', { className: 'card' }, el('summary', {}, 'Room size, if you know it'),
-    el('div', { className: 'row' }, ...size.map((e, i) => el('label', {}, ['Length', 'Width', 'Height'][i], e))), el('p', {}, 'The gaps are then right from the first second.'));
-  const start = button('START', () => {
-    const v = size.map(e => parseFloat(e.value));
-    film({ id: store.newId(), name, size: v.every(x => x >= 1 && x <= 200) ? v : null, started: Date.now(), seconds: 0, part: 0, next: 1, marks: [], joins: {} });
-  }, true);
-  const video = el('input', { type: 'file', accept: 'video/*', hidden: true, onchange: () => video.files[0] && sendVideo(video.files[0]) });
+    el('div', { className: 'row' }, ...size.map((e, i) => el('label', {}, ['Length', 'Width', 'Height'][i], e))), el('p', {}, can ? 'The gaps are then right from the first second.' : 'A video alone does not know metres, so please measure the room.'));
+  const given = () => { const v = size.map(e => parseFloat(e.value)); return v.every(x => x >= 1 && x <= 200) ? v : null; };
+  const start = button('START', () => film({ id: store.newId(), name, size: given(), started: Date.now(), seconds: 0, part: 0, next: 1, marks: [], joins: {} }), true);
+  const video = el('input', { type: 'file', accept: 'video/*', hidden: true, onchange: () => video.files[0] && sendVideo(video.files[0], name, given()) });
   const can = await supported();
   show(el('h1', {}, can ? 'Stand in the doorway' : 'Film a normal video'),
     el('p', {}, can ? 'Hold the phone upright. Press START, then walk slowly through the room.'
       : 'This phone cannot measure while filming. Walk slowly through the room with the normal camera, then send the video from here.'),
-    ...(can ? [box] : []), el('div', { className: 'grow' }),
+    box, el('div', { className: 'grow' }),
     ...waiting.map(r => el('div', { className: 'card' }, el('b', {}, `${r.name}: ${clock(r.seconds)} saved`),
       el('div', { className: 'row' }, ...(can ? [button('CONTINUE', () => film(r, true))] : []), button('BUILD IT', () => finish(r))))),
     ...(can ? [start] : []), el('div', { className: 'row' }, button('SEND A VIDEO', () => video.click(), !can), ...(can ? [button('PHONE CHECK', check)] : [])), video,
@@ -109,15 +107,19 @@ async function finish(room) {
       await new Promise(r => setTimeout(r, 1000));
     }
   }
-  while (!stop) {
-    const job = await ask(`/job?id=${room.job}`).catch(() => null);
+  await watch(room.job, { text, bar, title, last }, () => stop, button('DELETE FROM PHONE', async e => { e.target.disabled = true; await store.remove(room.id); e.target.textContent = 'DELETED'; }));
+}
+
+/** Follows the work on the laptop until it is done. */
+async function watch(id, { text, bar, title, last }, stopped, ...more) {
+  while (!stopped()) {
+    const job = await ask(`/job?id=${id}`).catch(() => null);
     if (job?.state) {
       bar.style.width = `${60 + 0.4 * job.percent}%`;
       text.textContent = job.text;
       title.textContent = job.scene ? 'Ready' : job.state === 'failed' ? 'It did not work' : 'The laptop is building';
       if (job.scene && !last.children.length) {
-        last.append(el('a', { className: 'button main', href: `http://${laptop.address}/round2/?scene=${job.scene}&key=${laptop.key}` }, 'WALK THROUGH IT'),
-          button('DELETE FROM PHONE', async e => { e.target.disabled = true; await store.remove(room.id); e.target.textContent = 'DELETED'; }));
+        last.append(el('a', { className: 'button main', href: `http://${laptop.address}/round2/?scene=${job.scene}&key=${laptop.key}` }, 'WALK THROUGH IT'), ...more);
       }
       if (job.state === 'done' || job.state === 'failed') return;
     }
@@ -125,15 +127,16 @@ async function finish(room) {
   }
 }
 
-async function sendVideo(file) {
-  const text = el('p', {}, 'Keep this page open.'), bar = el('i', { style: 'width:0%' });
-  show(el('h1', {}, 'Sending the video'), text, el('div', { className: 'bar' }, bar), el('div', { className: 'grow' }), button('BACK', home));
+async function sendVideo(file, room, size) {
+  const text = el('p', {}, 'Keep this page open.'), bar = el('i', { style: 'width:0%' }), title = el('h1', {}, 'Sending the video'), last = el('div', { className: 'row' });
+  let stop = false;
+  show(title, text, el('div', { className: 'bar' }, bar), el('div', { className: 'grow' }), last, button('BACK', () => { stop = true; home(); }));
   if (!(await hello())) { text.textContent = 'The laptop is not near. Scan the QR code on the laptop, then try again.'; return; }
   const x = new XMLHttpRequest();                         // fetch cannot show the progress of an upload
-  x.open('POST', `http://${laptop.address}/video?name=${encodeURIComponent(file.name)}`);
+  x.open('POST', `http://${laptop.address}/video?name=${encodeURIComponent(file.name)}&room=${encodeURIComponent(room)}&size=${(size || []).join('x')}`);
   x.setRequestHeader('x-key', laptop.key);
-  x.upload.onprogress = e => { bar.style.width = `${100 * e.loaded / e.total}%`; };
-  x.onload = () => { text.textContent = x.status === 200 ? 'It is on the laptop. Give it a name there and press BUILD.' : 'The laptop did not take it. Try again.'; };
+  x.upload.onprogress = e => { bar.style.width = `${60 * e.loaded / e.total}%`; };
+  x.onload = () => { if (x.status === 200) watch(JSON.parse(x.responseText).job, { text, bar, title, last }, () => stop); else text.textContent = 'The laptop did not take it. Try again.'; };
   x.onerror = () => { text.textContent = 'The connection was cut. Try again.'; };
   x.send(file);
 }
