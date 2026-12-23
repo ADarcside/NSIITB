@@ -89,7 +89,10 @@ def compare_all(found: Sequence[Found], pairs: Sequence[Tuple[int, int]], k: Seq
 def alike(found: Sequence[Tuple[np.ndarray, np.ndarray, float]], words: int = 64) -> np.ndarray:
     """How much every photo looks like every other one (each detail is compared with typical details, the rest is summed up)."""
     every = [d[1] for d in found]
-    pool = np.concatenate([d[:: max(1, len(d) // 120)] for d in every if len(d)])
+    pool = [d[:: max(1, len(d) // 120)] for d in every if len(d)]
+    if sum(map(len, pool)) < 2 * words:                                # black pictures
+        return np.zeros((len(every), len(every)), np.float32)
+    pool = np.concatenate(pool)
     cv2.setRNGSeed(1)
     _, _, centre = cv2.kmeans(pool[:20000], words, None, (cv2.TERM_CRITERIA_MAX_ITER, 12, 0), 1, cv2.KMEANS_PP_CENTERS)
     out = np.zeros((len(every), words * pool.shape[1]), np.float32)

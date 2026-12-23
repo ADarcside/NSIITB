@@ -1,0 +1,38 @@
+name: Live capture
+
+on:
+  push:
+    branches: [live-capture]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: live-capture-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  program:
+    name: Program on ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, ubuntu-latest]
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 22
+      - run: python -m pip install pytest==9.1.1 numpy==2.5.3 scipy==1.18.1 numba==0.68.1 opencv-python-headless==4.14.0.94
+      - name: Installer with warm-up and icon
+        shell: bash
+        run: |
+          mkdir -p "../a site/round2" && echo "<html></html>" > "../a site/round2/index.html"
+          python -m pipeline.live.install --site "../a site"
+      - run: python -m pytest -q --durations=8 tests/pipeline/test_scan.py tests/pipeline/test_live_session.py tests/pipeline/test_live_map.py tests/pipeline/test_live_server.py tests/pipeline/test_live_scene.py tests/pipeline/test_live_drone.py tests/pipeline/test_live_video.py
