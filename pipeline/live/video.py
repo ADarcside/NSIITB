@@ -1,0 +1,265 @@
+"""
+Namma Space: an ordinary video becomes a capture folder, so the same builder makes the room (pipeline/live/scene.py).
+
+    film -> sharp pictures, more of them where the camera turned fast
+         -> where the camera was, from the pictures alone (pipeline/live/track.py)
+         -> upright and in metres, with the size of the room from the tape
+         -> depth pictures (pipeline/live/stereo.py)
+
+Runs on the processor only. A film that cannot be measured still gives a sketch of the room (pipeline/live/sketch.py).
+"""
+
+from __future__ import annotations
+
+import shutil
+import tempfile
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+from typing import Callable, Dict, List, NamedTuple, Optional, Sequence, Tuple, Union
+
+import cv2
+import numpy as np
+
+from pipeline import scan as sc
+from pipeline.live import stereo
+from pipeline.live.livemap import LiveMap
+from pipeline.live.session import CaptureError, Session, Writer, read_picture, unbend
+from pipeline.live.track import Track, follow
+
+Log = Callable[[str], None]
+FILMS = (".mp4", ".mov", ".m4v", ".mkv", ".avi", ".webm", ".3gp")
+SIZE = 1280                               # pictures are kept at this size (long side)
+MOST = 360                                # pictures, and depth pictures, at most
+MOST_DEPTH = 150
+HELD_AT = 1.45                            # usual height of a phone while filming, when nobody measured the room
+
+
+class Picture(NamedTuple):
+    t: float
+    file: Path
+
+
+# ---------- pictures ----------
+
+def pictures(film: Union[str, Path], into: Path, log: Log = lambda text: None, share: float = 0.07) -> List[Picture]:
+    """Takes sharp pictures out of a film: a new one whenever the view has moved by a part of the picture, or after 0.6 s."""
+    film, copy = Path(film), None
+    cap = cv2.VideoCapture(str(film))
+    if not cap.isOpened():                                             # a folder with letters that OpenCV cannot read
+        copy = Path(tempfile.mkdtemp()) / ("film" + film.suffix.lower())
+        shutil.copyfile(film, copy)
+        cap = cv2.VideoCapture(str(copy))
+        if not cap.isOpened():
+            raise CaptureError("This film cannot be opened. Save it as .mp4 (H.264) and try again")
+    into.mkdir(parents=True, exist_ok=True)
+    rate = cap.get(cv2.CAP_PROP_FPS) or 30.0
+    rate = rate if 1 < rate < 250 else 30.0
+    skip = max(1, round(rate / 12))
+    out: List[Tuple[Picture, float]] = []
+    before: Optional[np.ndarray] = None
+    since, waiting, i, last = 0.0, [], -1, -1e9                        # way since the last picture; candidates: sharpness, time, picture
+    try:
+        while cap.grab():
+            i += 1
+            if i % skip:
+                continue
+            ok, img = cap.retrieve()
+            if not ok:
+                continue
+            t = cap.get(cv2.CAP_PROP_POS_MSEC) / 1000 or i / rate
+            t = t if t > (out[-1][0].t if out else -1) else i / rate
+            small = cv2.cvtColor(cv2.resize(img, None, fx=160 / max(img.shape[:2]), fy=160 / max(img.shape[:2]), interpolation=cv2.INTER_AREA),
+                                 cv2.COLOR_BGR2GRAY).astype(np.float32)
+            if before is not None and before.shape == small.shape:
+                (dx, dy), sure = cv2.phaseCorrelate(before, small, _window(small.shape))
+                since += min(0.3, float(np.hypot(dx, dy)) / 160) if sure > 0.05 else 0.04
+            before = small
+            half = cv2.resize(img, None, fx=640 / max(img.shape[:2]), fy=640 / max(img.shape[:2]), interpolation=cv2.INTER_AREA)
+            waiting.append((float(cv2.Laplacian(cv2.cvtColor(half, cv2.COLOR_BGR2GRAY), cv2.CV_32F).var()), t, since, img))
+            waiting = waiting[-6:]
+            if not out or since >= share or t - last >= 0.6:
+                late = [w for w in waiting if w[2] >= 0.6 * since] or waiting[-1:]
+                _, at, way, img = max(late, key=lambda w: w[0])
+                s = min(1.0, SIZE / max(img.shape[:2]))
+                img = cv2.resize(img, None, fx=s, fy=s, interpolation=cv2.INTER_AREA) if s < 1 else img
+                file = into / f"{len(out) + 1:06d}.jpg"
+                file.write_bytes(cv2.imencode(".jpg", img, [cv2.IMWRITE_JPEG_QUALITY, 92])[1].tobytes())
+                out.append((Picture(at, file), way))
+                since, last = since - way, at
+                waiting = [(a, b, c - way, d) for a, b, c, d in waiting if b > at]
+    finally:
+        cap.release()
+        if copy:
+            shutil.rmtree(copy.parent, ignore_errors=True)
+    if len(out) > MOST:                                                # leave out those that moved least
+        way = np.cumsum([w + 0.01 for _, w in out])
+        keep = np.unique(np.searchsorted(way, np.linspace(way[0], way[-1], MOST)).clip(0, len(out) - 1))
+        for q in set(range(len(out))) - set(keep.tolist()):
+            out[q][0].file.unlink()
+        out = [out[q] for q in keep]
+    log(f"{len(out)} pictures from {out[-1][0].t if out else 0:.0f} s of film")
+    return [p for p, _ in out]
+
+
+_windows: Dict[Tuple[int, int], np.ndarray] = {}
+
+
+def _window(shape: Tuple[int, int]) -> np.ndarray:
+    if shape not in _windows:
+        _windows[shape] = cv2.createHanningWindow(shape[::-1], cv2.CV_32F)
+    return _windows[shape]
+
+
+# ---------- upright and in metres ----------
+
+def upright(track: Track) -> np.ndarray:
+    """Turns the world so that +Y is up. People hold a camera level: its sideways axis lies flat, whichever way it looks."""
+    r = track.r[track.placed]
+    side, up = r[:, 0], -r[:, 1]
+    mean = up.mean(0) / np.linalg.norm(up.mean(0))
+    y = np.linalg.solve(side.T @ side + 0.02 * len(r) * np.eye(3), 0.02 * len(r) * mean)
+    return _with_up(y / np.linalg.norm(y))
+
+
+def _with_up(y: np.ndarray) -> np.ndarray:
+    x = np.cross(y, [0, 0, 1.0] if abs(y[2]) < 0.9 else [1.0, 0, 0])
+    x /= np.linalg.norm(x)
+    return np.stack([x, y, np.cross(x, y)])
+
+
+def as_scan(points: np.ndarray) -> sc.Splats:
+    return dict(xyz=points.astype(float), alpha=np.ones(len(points)), rgb=np.full((len(points), 3), 0.5))
+
+
+def stand(points: np.ndarray, eyes: np.ndarray, size: Optional[Sequence[float]]) -> sc.Fit:
+    """Room frame for points of unknown scale with +Y up. eyes: the camera positions."""
+    y = np.array([0.0, 1, 0])
+    if size:
+        return sc.solve(as_scan(points), size, up=y)
+    fit = sc.solve(as_scan(points), up=y)
+    s = HELD_AT / max(0.05, float(np.median(eyes @ fit.matrix[1, :3] + fit.matrix[1, 3])))
+    m = fit.matrix.copy()
+    m[:3] *= s
+    return fit._replace(matrix=m, scale=s * fit.scale, found=s * np.array(fit.found))
+
+
+def moved(track: Track, m: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
+    """Turns and positions of the cameras after a change of the world (turn, scale and shift in one matrix)."""
+    s = float(np.cbrt(np.linalg.det(m[:3, :3])))
+    return track.r @ (m[:3, :3] / s).T, track.c @ m[:3, :3].T + m[:3, 3]
+
+
+# ---------- depth ----------
+
+def partners(track: Track, use: np.ndarray, sources: int = 5, checks: int = 10) -> Tuple[Dict[int, List[int]], Dict[int, List[int]]]:
+    """For every photo the ones to compare it with (same things, seen from a clearly different place), and more to check it with."""
+    near: Dict[int, List[Tuple[float, int]]] = {}
+    for i, j, n, angle in track.partners:
+        good = n * np.exp(-(np.log(max(angle, 0.1) / 9.0) / 0.7) ** 2 / 2)
+        near.setdefault(i, []).append((good, j))
+        near.setdefault(j, []).append((good, i))
+    allowed = set(use.tolist())
+    a, b = {}, {}
+    for i in use.tolist():
+        rows = [j for g, j in sorted(near.get(i, []), reverse=True) if g > 3]
+        a[i] = rows[:sources]
+        b[i] = [j for j in rows if j in allowed][:checks]
+    return a, b
+
+
+def measure(photos: Sequence[Path], track: Track, m: np.ndarray, room: Sequence[float], log: Log
+            ) -> Tuple[Dict[int, np.ndarray], Dict[int, stereo.View]]:
+    """Depth pictures in metres for up to MOST_DEPTH photos, checked against each other."""
+    r, c = moved(track, m)
+    placed = np.nonzero(track.placed)[0]
+    use = placed[np.unique(np.linspace(0, len(placed) - 1, min(MOST_DEPTH, len(placed))).round().astype(int))]
+    compare, check = partners(track, use)
+    use = np.array([i for i in use if len(compare[i]) >= 2], int)
+
+    def look(i: int) -> stereo.View:
+        img = cv2.cvtColor(read_picture(photos[i]), cv2.COLOR_BGR2RGB)
+        h, w = img.shape[:2]
+        k = [track.focal, track.focal, w / 2, h / 2]
+        return stereo.view(unbend(img, k, track.bend) if abs(track.bend) > 0.0015 else img, r[i], c[i], k)
+    need = sorted({int(i) for i in use} | {j for i in use for j in compare[i]})
+    with ThreadPoolExecutor() as pool:
+        views = dict(zip(need, pool.map(look, need)))
+        found = list(pool.map(lambda i: stereo.depth(views[i], [views[j] for j in compare[i]], room)[0], use.tolist()))
+    at = {int(i): q for q, i in enumerate(use)}
+    kept = stereo.checked(found, [views[i] for i in use], [[at[j] for j in check[i] if j in at] for i in use])
+    share = float(np.mean([(z > 0).mean() for z in kept])) if kept else 0.0
+    log(f"depth for {len(use)} pictures, {100 * share:.0f} percent of it confirmed")
+    return {int(i): z for i, z in zip(use, kept)}, views
+
+
+def straighten(normal: np.ndarray) -> np.ndarray:
+    """Small turn that makes floors and ceilings exactly level."""
+    turn = np.eye(3)
+    for limit in (12, 7, 4):
+        q = normal @ turn.T
+        q = q[np.abs(q[:, 1]) > np.cos(np.radians(limit))]
+        if len(q) < 200:
+            break
+        y = (q * np.sign(q[:, 1:2])).mean(0)
+        y /= np.linalg.norm(y)
+        axis = np.cross(y, [0, 1.0, 0])                                # turns y onto the vertical
+        turn = cv2.Rodrigues(axis / max(1e-12, np.linalg.norm(axis)) * np.arcsin(min(1.0, np.linalg.norm(axis))))[0] @ turn
+    return turn
+
+
+# ---------- all together ----------
+
+def convert(film: Union[str, Path], folder: Path, name: str, size: Optional[Sequence[float]] = None, log: Log = lambda text: None,
+            ready: Callable[[List[Picture]], None] = lambda pics: None) -> Session:
+    """Makes a capture folder from a film. ready is called with the pictures, before the long work starts."""
+    work = folder / "film"
+    pics = pictures(film, work, log)
+    if not pics:
+        raise CaptureError("There are no pictures in this film")
+    ready(pics)
+    photos = [p.file for p in pics]
+    track = follow(photos, log=log)
+    if track.placed.sum() < 12 or len(track.points) < 300:
+        raise CaptureError("The film is too short, too dark or too shaken to measure the room")
+    # first from the details, then again from the depth pictures
+    up = np.eye(4)
+    up[:3, :3] = upright(track)
+    fit = stand(track.points @ up[:3, :3].T, track.c[track.placed] @ up[:3, :3].T, size)
+    m, room = fit.matrix @ up, [float(v) for v in fit.found]
+    log("rough size {:.2f} x {:.2f} x {:.2f} m".format(*room))
+    depth, views = measure(photos, track, m, room, log)
+    r, c = moved(track, m)
+    fused = LiveMap(0.05, colour=False, far=stereo.FAR)
+    for i, z in depth.items():
+        k = views[i].k
+        fused.add(z, _pose(r[i], c[i]), [k[0, 0], k[1, 1], k[0, 2], k[1, 2], z.shape[1], z.shape[0]])
+    s = fused.surface(0.6)
+    if len(s.xyz) < 3000:
+        raise CaptureError("Too little of the room could be measured from this film")
+    level = np.eye(4)
+    level[:3, :3] = straighten(s.normal)
+    fit = stand(s.xyz @ level[:3, :3].T, c[track.placed] @ level[:3, :3].T, size)
+    change = fit.matrix @ level
+    grow = float(np.cbrt(np.linalg.det(change[:3, :3])))
+    r, c = moved(track, change @ m)
+    log("scale changed by {:+.1f} percent, turned by {:.1f} degrees".format(
+        100 * (grow - 1), np.degrees(np.arccos(np.clip(level[1, 1], -1, 1)))))
+
+    writer = Writer(folder, "video", name, size, "film " + Path(film).name, solved=True, bend=round(track.bend, 5),
+                    film_seconds=round(pics[-1].t, 1), placed_share=round(float(track.placed.mean()), 3))
+    h, w = read_picture(photos[0]).shape[:2]
+    for i in np.nonzero(track.placed)[0].tolist():
+        z = depth.get(i)
+        k = views[i].k if z is not None else None
+        writer.add(pics[i].t, _pose(r[i], c[i]), photos[i].read_bytes(), [track.focal, track.focal, w / 2, h / 2, w, h],
+                   None if z is None else z * grow, None if z is None else [k[0, 0], k[1, 1], k[0, 2], k[1, 2], z.shape[1], z.shape[0]])
+    writer.close()
+    shutil.rmtree(work, ignore_errors=True)
+    return Session(folder)
+
+
+def _pose(r: np.ndarray, c: np.ndarray) -> np.ndarray:
+    """World to camera (x right, y down, z ahead) to the camera pose of a capture folder."""
+    m = np.eye(4)
+    m[:3, :3], m[:3, 3] = r.T * [1, -1, -1], c
+    return m

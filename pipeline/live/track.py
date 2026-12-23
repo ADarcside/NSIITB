@@ -15,6 +15,7 @@ from typing import Callable, List, NamedTuple, Sequence, Tuple
 
 import cv2
 import numpy as np
+from scipy.sparse import csr_matrix, triu
 
 from pipeline.live.align import adjust, alike, all_details, compare_all, same_places
 from pipeline.live.session import Frame, read_picture
@@ -33,6 +34,7 @@ class Track(NamedTuple):
     bend: float
     points: np.ndarray                    # (m, 3) details on the map
     error: float                          # median error left, in pixels of the photo as it is
+    partners: List[Tuple[int, int, int, float]]       # photos that share details: i, j, how many, angle between their views of them
 
 
 def match(photos: Sequence[Path], shape: Tuple[int, int], focal: float, log: Log) -> Tuple[np.ndarray, np.ndarray, np.ndarray, list]:
@@ -136,6 +138,20 @@ class Map:
         ok = np.bincount(self.point[seen[e < 2 * PIXELS]], minlength=len(self.on)) >= 2
         self.on &= ok
         return float(np.median(e[e < 2 * PIXELS])) if (e < 2 * PIXELS).any() else 1e6
+
+    def partners(self, least: int = 25) -> List[Tuple[int, int, int, float]]:
+        rows = np.nonzero(self.placed[self.cam] & self.fine & self.on[self.point])[0]
+        seen = csr_matrix((np.ones(len(rows), np.int32), (self.cam[rows], self.point[rows])), (len(self.placed), len(self.on)))
+        shared = triu(seen @ seen.T, 1).tocoo()
+        out = []
+        for i, j, n in zip(shared.row, shared.col, shared.data):
+            if n < least:
+                continue
+            p = np.intersect1d(seen.indices[seen.indptr[i]:seen.indptr[i + 1]], seen.indices[seen.indptr[j]:seen.indptr[j + 1]])[:200]
+            a, b = (self.x[p] - self.c[q] for q in (i, j))
+            cos = (a * b).sum(1) / (np.linalg.norm(a, axis=1) * np.linalg.norm(b, axis=1))
+            out.append((int(i), int(j), int(n), float(np.degrees(np.median(np.arccos(np.clip(cos, -1, 1)))))))
+        return out
 
     def place(self, i: int, least: int = 18, share: float = 0.3) -> bool:
         """Finds where photo i was taken from the details already on the map."""
@@ -260,7 +276,7 @@ def follow(photos: Sequence[Path], focal: float = 0.0, log: Log = lambda text: N
     guess = focal or 0.8 * max(h, w)
     n = len(photos)
     uv, cam, start, rows = match(photos, (h, w), guess, log)
-    none = Track(np.zeros(n, bool), np.tile(np.eye(3), (n, 1, 1)), np.zeros((n, 3)), guess, 0.0, np.zeros((0, 3)), 1e6)
+    none = Track(np.zeros(n, bool), np.tile(np.eye(3), (n, 1, 1)), np.zeros((n, 3)), guess, 0.0, np.zeros((0, 3)), 1e6, [])
     if len(cam) < 200:
         return none
     pieces: List[Map] = []
@@ -283,7 +299,7 @@ def follow(photos: Sequence[Path], focal: float = 0.0, log: Log = lambda text: N
     for soft in ((6, 4, 4, 3, 3), (3, 2, 2, 2, 2), (2, 2, 2, 2)):
         error = m.solve(soft, (0.5, 0.1))
         m.add_points()
-    best = Track(m.placed.copy(), m.r, m.c, m.focal, m.bend, m.x[m.on], error * unit)
+    best = Track(m.placed.copy(), m.r, m.c, m.focal, m.bend, m.x[m.on], error * unit, m.partners())
     log(f"{best.placed.sum()} of {n} photos placed with {len(best.points):,} details, {best.error:.1f} pixels left, "
         f"focal length {best.focal / max(h, w):.3f} of the long side, bend {best.bend:+.3f}")
     return best

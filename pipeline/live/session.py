@@ -1,7 +1,8 @@
 """
 Namma Space: the capture folder. Phone, drone and old video all write the same thing, so one builder serves all three.
 
-    session.json    option (phone, drone, video), name, size_m [length, width, height] or null, started_at, device
+    session.json    option (phone, drone, video), name, size_m [length, width, height] or null, started_at, device;
+                    solved: positions are exact already; bend: of the lens, see unbend
     poses.jsonl     one line per saved picture, in time order:
                     {"i", "t" (s), "part", "pose" (16 numbers, camera to world, column by column; null if the
                      camera did not know where it was),
@@ -218,7 +219,7 @@ class Session:
             (image, k), (depth, kd) = files["image"], files["depth"]
             if image is None and depth is None:
                 return None
-            return Frame(int(v["i"]), float(v["t"]), int(v.get("part", 0)), pose, k, kd, image, depth)
+            return Frame(int(v["i"]), float(v["t"]), int(v.get("part", 0)), pose, k, kd, image, depth, None, float(self.info.get("bend") or 0))
         except (ValueError, KeyError, TypeError):
             return None
 

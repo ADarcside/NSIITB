@@ -382,7 +382,7 @@ def build(session: Session, site: Union[str, Path], name: Optional[str] = None, 
 
     placed, details_, lost = join_parts(session.placed(), session.info.get("joins"), say)
     session.frames = placed
-    if exact:
+    if exact and not session.info.get("solved"):
         fixed = align(placed, say, details_)
         if fixed.ok:
             zoom = np.array([fixed.zoom, fixed.zoom, 1, 1, 1, 1])

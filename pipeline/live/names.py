@@ -26,6 +26,8 @@ def find(xyz: np.ndarray, normal: np.ndarray, room: Sequence[float], voxel: floa
     Each: name, x, z, length, width, turn (degrees), y0, y1, sure (0 to 1), aliases."""
     l, w, h = room
     out: List[Dict[str, Any]] = []
+    if l * w > 70 or min(l, w) < 2.0:                                  # in halls and corridors the same shapes are seats, steps and rails
+        return out
     n = (int(np.ceil(l / CELL)) + 2, int(np.ceil(w / CELL)) + 2)
     cell = lambda p: tuple(np.floor((p[:, [0, 2]] + [l / 2, w / 2]) / CELL).astype(int).clip(0, [n[0] - 1, n[1] - 1]).T)
     full = max(1.0, (CELL / voxel) ** 2)                               # points on one cell of a solid level surface
