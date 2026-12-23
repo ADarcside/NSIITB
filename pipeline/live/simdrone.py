@@ -30,7 +30,7 @@ from pipeline.live.polish import Painter
 FAST, PUSH, RISE = 0.6, 1.0, 0.5          # metres in a second, metres in a second squared, up and down
 BODY = 0.12                               # half of its width
 MINUTES = 8.0                             # one battery
-PHOTO = (320.0, 320.0, 320.0, 240.0, 640, 480)         # 90 x 74 degrees
+PHOTO = (480.0, 480.0, 480.0, 360.0, 960, 720)         # 90 x 74 degrees
 DEPTH = (80.0, 80.0, 80.0, 60.0, 160, 120)
 REACH = 8.0                               # the depth sensors see this far, although badly
 
