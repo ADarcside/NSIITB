@@ -323,7 +323,8 @@ def mark(shape: Shape) -> np.ndarray:
     f = (np.arange(paint.SUB) + 0.5) / paint.SUB - 0.5
     p = (shape.xyz[:, None, None] + shape.ua[:, None, None] * f[None, :, None, None] + shape.va[:, None, None] * f[None, None, :, None])
     n = shape.normal
-    right = np.where((np.abs(n[:, 1]) > 0.5)[:, None], [1.0, 0, 0], np.stack([n[:, 2], 0 * n[:, 1], -n[:, 0]], 1))
+    level = np.stack([np.sign(n[:, 1]), 0 * n[:, 1], 0 * n[:, 1]], 1)          # on the ceiling the text is read from below
+    right = np.where((np.abs(n[:, 1]) > 0.5)[:, None], level, np.stack([n[:, 2], 0 * n[:, 1], -n[:, 0]], 1))
     down = np.where((np.abs(n[:, 1]) > 0.5)[:, None], [0, 0, 1.0], [0, -1.0, 0])
     along = np.einsum("nabk,nk->nab", p, right), np.einsum("nabk,nk->nab", p, down)
     i = [np.floor(a / px).astype(int) for a in along]
