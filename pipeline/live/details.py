@@ -20,6 +20,7 @@ import time
 from typing import Callable, Dict, List, NamedTuple, Optional, Sequence, Tuple
 
 import cv2
+import numba as nb
 import numpy as np
 
 from pipeline.live.polish import Painter, rates
@@ -76,6 +77,7 @@ def find(p: Painter, photos: Photos, use: Sequence[int], most: int = 60) -> List
         order, s = p.measure(np.dstack([im, contrast(im)]), photos.w2c[i], photos.half_k[i])
         total[order] += s
     show = total[:, 2] > 0.5
+    p.busy[:] = np.where(show, total[:, 1] / np.maximum(total[:, 2], 1e-9), 1)
     # collect in cubes of 8 cm
     low = p.xyz[show].min(0)
     c = np.floor((p.xyz - low) / CELL).astype(np.int64)
@@ -174,6 +176,41 @@ def missing(p: Painter, photos: Photos, depth: Callable[[int], Optional[np.ndarr
     return len(xyz)
 
 
+def calm(p: Painter, reach: float = 0.06, near: float = 0.07, plain: float = 0.4, rounds: int = 3) -> int:
+    """Where the photos show nothing but paint or cloth, only their noise can be learnt, and it shows as strokes. There every splat
+    takes the mean colour of its neighbours that have about the same colour (within near, 0 to 1). Edges and shadows stay."""
+    from scipy.spatial import cKDTree
+    rows = np.nonzero((p.busy < plain) & (p.free >= 0))[0]
+    if len(rows) < 100:
+        return 0
+    d, j = cKDTree(p.xyz[rows]).query(p.xyz[rows], 32, distance_upper_bound=3 * reach, workers=-1)
+    w = (np.exp(-d ** 2 / (2 * reach ** 2))).astype(np.float32)        # 0 where there are fewer neighbours
+    j = np.minimum(j, len(rows) - 1).astype(np.int32)
+    w *= p.op[rows][j]
+    colour = p.rgb[rows]
+    for _ in range(rounds):
+        colour = _share(colour, j, w, near)
+    p.rgb[rows] = colour
+    return len(rows)
+
+
+@nb.njit(parallel=True, cache=True, fastmath=True)
+def _share(colour, j, w, near):
+    out = np.empty_like(colour)
+    for i in nb.prange(len(colour)):
+        a = b = c = s = np.float32(0)
+        for q in range(j.shape[1]):
+            r, g, h = colour[j[i, q], 0], colour[j[i, q], 1], colour[j[i, q], 2]
+            e = (r - colour[i, 0]) ** 2 + (g - colour[i, 1]) ** 2 + (h - colour[i, 2]) ** 2
+            f = w[i, q] * np.exp(-e / (2 * near * near))
+            a, b, c, s = a + f * r, b + f * g, c + f * h, s + f
+        if s > 1e-6:
+            out[i, 0], out[i, 1], out[i, 2] = a / s, b / s, c / s
+        else:
+            out[i] = colour[i]
+    return out
+
+
 def improve(p: Painter, photos: Photos, depth: Callable[[int], Optional[np.ndarray]] = lambda i: None, rounds: float = 6,
             seconds: float = 600, hold: Sequence[int] = (), log: Log = lambda text: None, seed: int = 0) -> List[Group]:
     """The whole way: the room first, on photos of half size; then only the screen tiles that show details, at full size.
@@ -229,4 +266,5 @@ def improve(p: Painter, photos: Photos, depth: Callable[[int], Optional[np.ndarr
             + f"), {m + 1} steps on them")
     room(steps // 15, (0.25, 0.2), (0.05, 0.05), 1.0)                    # settle everything together
     p.drop((p.op < 0.05) & (p.free >= 0))
+    calm(p)
     return groups

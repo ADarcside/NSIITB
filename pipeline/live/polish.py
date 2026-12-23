@@ -328,7 +328,7 @@ def tiles(w: int, h: int) -> int:
 class Painter:
     """Splats that can be drawn and adjusted. rgb and photos from 0 to 1; camera frame x right, y down, z forward."""
 
-    PARTS = ("xyz", "logs", "quat", "rgb", "op", "logit", "free", "tag", "m1", "m2", "count")
+    PARTS = ("xyz", "logs", "quat", "rgb", "op", "logit", "free", "tag", "busy", "m1", "m2", "count")
 
     def __init__(self, splats: Dict[str, np.ndarray], free: Optional[np.ndarray] = None, soft: float = 0.1) -> None:
         """free: how much a splat may move, turn and grow: 1 fully, 0.1 on flat walls, -1 not at all, colour included."""
@@ -339,6 +339,7 @@ class Painter:
         n = len(self.xyz)
         self.free = np.ones(n, F) if free is None else a(free)
         self.tag = np.zeros(n, np.int32)                               # number of the detail group it belongs to, 0 = none
+        self.busy = np.ones(n, F)                                      # how much happens in the photos where it shows, 0 = plain
         self.soft = F(soft)                                            # least size of a splat on the screen (pixels squared)
         self.m1, self.m2, self.count = np.zeros((n, 13), F), np.zeros((n, 13), F), np.zeros(n, np.int32)
         self._p, self._m, self._seen, self._all = np.empty((0, 7), F), np.empty((0, 6), F), {}, np.empty(0, np.int32)
@@ -398,7 +399,7 @@ class Painter:
                           op=np.full(n, op), logit=np.full(n, np.log(op / (1 - op))), free=np.ones(n), tag=tag), n)
 
     def _append(self, new: Dict[str, np.ndarray], n: int) -> None:
-        new.update(m1=np.zeros((n, 13)), m2=np.zeros((n, 13)), count=np.zeros(n))
+        new.update(m1=np.zeros((n, 13)), m2=np.zeros((n, 13)), count=np.zeros(n), busy=np.ones(n))
         for name in self.PARTS:
             old = getattr(self, name)
             setattr(self, name, np.concatenate([old, new[name].astype(old.dtype)]))

@@ -225,10 +225,17 @@ def measure(photos: Sequence[Path], track: Track, m: np.ndarray, room: Sequence[
         h, w = img.shape[:2]
         k = [track.focal, track.focal, w / 2, h / 2]
         return stereo.view(unbend(img, k, track.bend) if abs(track.bend) > 0.0015 else img, r[i], c[i], k)
-    need = sorted({int(i) for i in use} | {j for i in use for j in compare[i]})
+    views: Dict[int, stereo.View] = {}
+    found: List[np.ndarray] = []
     with ThreadPoolExecutor() as pool:
-        views = dict(zip(need, pool.map(look, need)))
-        found = list(pool.map(lambda i: stereo.depth(views[i], [views[j] for j in compare[i]], room)[0], use.tolist()))
+        for a in range(0, len(use), 16):                               # a few at a time: a long film has more pictures than fit in memory
+            now = use[a:a + 16].tolist()
+            need = sorted(set(now).union(*(compare[i] for i in now)))
+            fresh = [i for i in need if i not in views]
+            views.update(zip(fresh, pool.map(look, fresh)))
+            found += pool.map(lambda i: stereo.depth(views[i], [views[j] for j in compare[i]], room)[0], now)
+            views = {i: v for i, v in views.items() if i in compare or i in need}
+        views = {i: views[i] for i in use.tolist()}
     at = {int(i): q for q, i in enumerate(use)}
     near = {i: sorted((q for q in at if q != i), key=lambda q: _apart(r, c, i, q))[:10] for i in at}
     rig = stereo.Together(found, [views[i] for i in use], [[at[j] for j in near[int(i)]] for i in use])

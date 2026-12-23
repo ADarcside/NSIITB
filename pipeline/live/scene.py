@@ -324,7 +324,8 @@ def to_splats(shape: Shape, colour: np.ndarray, limit: float, spread: float = 0.
     y = np.cross(z, x)
     lv = np.abs((va * y).sum(1))
     f0 = (rgb / 255.0 - 0.5) / sc.C0
-    size = np.stack([lu * part * spread, lv * part * spread, np.full(len(i), thin)], 1)
+    wide = part * np.where(part < 1, spread, 0.78)                     # plain tiles reach further over each other, or a faint grid shows
+    size = np.stack([lu * wide, lv * wide, np.full(len(i), thin)], 1)
     return dict(xyz=centre, alpha=np.full(len(i), 0.97), f0=f0, rgb=np.clip(rgb / 255.0, 0, 1), size=size,
                 quat=quaternions(np.stack([x, y, z], 2)))
 
