@@ -32,11 +32,11 @@ def in_room(scene: Path, file: str = "full.spz") -> Tuple[sc.Splats, np.ndarray,
     return s, m, float(np.cbrt(np.linalg.det(m[:3, :3])))
 
 
-def from_above(scene: Path, ppm: int = 80, below: float = 2.0) -> Tuple[np.ndarray, Dict[str, Any]]:
+def from_above(scene: Path, ppm: int = 100, below: float = 2.0) -> Tuple[np.ndarray, Dict[str, Any]]:
     """Picture (red, green, blue) and where it lies: pixel = (x - x0) * ppm, (z - z0) * ppm."""
     b = json.loads((scene / "manifest.json").read_text(encoding="utf-8"))["bounds"]
-    lite = (scene / "lite.spz").is_file()
-    s, _, scale = in_room(scene, "lite.spz" if lite else "full.spz")
+    big = sc.count_splats(scene / "full.spz") > 2_000_000 and (scene / "lite.spz").is_file()
+    s, _, scale = in_room(scene, "lite.spz" if big else "full.spz")
     x0, z0 = b["minX"] - 0.45, b["minZ"] - 0.45
     w, h = int((b["maxX"] - x0 + 0.45) * ppm), int((b["maxZ"] - z0 + 0.45) * ppm)
     p = s["world"]

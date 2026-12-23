@@ -1,0 +1,31 @@
+<!DOCTYPE html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <meta name="color-scheme" content="dark" />
+    <title>Fix a room - Namma Space</title>
+    <link rel="stylesheet" href="laptop.css" />
+    <style>
+      main.fix { max-width: none; grid-template-columns: minmax(0, 1fr) 340px; gap: 24px; padding: 22px 28px; align-items: start; }
+      #sheet { background: #18181c; border: 1px solid var(--line); border-radius: 12px; overflow: hidden; touch-action: none; }
+      #sheet svg { display: block; width: 100%; max-height: calc(100vh - 160px); }
+      #sheet .thing { fill: rgb(255 255 255 / 0.03); stroke: #fff; stroke-width: 1.6; stroke-dasharray: 6 4; vector-effect: non-scaling-stroke; cursor: grab; }
+      #sheet .thing.on { stroke: var(--gold); stroke-width: 3; stroke-dasharray: none; fill: rgb(255 215 0 / 0.12); }
+      #sheet .was { fill: url(#hatch); stroke: var(--gap); stroke-width: 1.5; vector-effect: non-scaling-stroke; }
+      #sheet .handle { fill: var(--gold); stroke: #15130a; stroke-width: 1.5; vector-effect: non-scaling-stroke; cursor: grab; }
+      #sheet text { fill: #fff; font-weight: 700; text-anchor: middle; paint-order: stroke; stroke: rgb(0 0 0 / 0.75); stroke-width: 0.045px; pointer-events: none; }
+      #sheet .tape { stroke: var(--blue); stroke-width: 3; vector-effect: non-scaling-stroke; }
+      .side { display: grid; gap: 18px; } .side h1 { margin: 0; font-size: 26px; }
+      .tools { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
+      .steps { list-style: none; display: grid; gap: 6px; font-size: 15px; } .steps li { background: var(--card); border: 1px solid var(--line); border-radius: 8px; padding: 8px 12px; }
+      .steps li.bad { border-color: var(--bad); }
+      @media (max-width: 900px) { main.fix { grid-template-columns: 1fr; } }
+    </style>
+  </head>
+  <body>
+    <header class="top"><b>NAMMA SPACE</b><a class="button" href="/">All rooms</a></header>
+    <main class="fix"><div id="sheet"></div><div class="side" id="side"></div></main>
+    <script type="module" src="fix.js"></script>
+  </body>
+</html>

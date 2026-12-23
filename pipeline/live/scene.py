@@ -418,6 +418,7 @@ def build(session: Session, site: Union[str, Path], name: Optional[str] = None, 
     unseen = made_up.copy()
     unseen[made_up] = ~agreeing(Shape(*(v[made_up] for v in whole)), frames, views, small, gain, best[made_up])
     colour[unseen] = mark(Shape(*(v[unseen] for v in whole)))
+    in_view = known(m, fit, whole.xyz + 0.12 * whole.normal, least)[1] | known(m, fit, whole.xyz + 0.25 * whole.normal, least)[1]     # not behind something
     bare = ~seen & ~made_up                                            # measured, but no photo shows it: colour of the nearest
     if bare.any() and seen.any():
         from scipy.spatial import cKDTree
@@ -449,7 +450,7 @@ def build(session: Session, site: Union[str, Path], name: Optional[str] = None, 
                          sc.Fit(np.eye(4), 1.0, fit.found, fit.floor_rms, fit.wrong, fit.note), fmap, lite=lite,
                          pois=names.as_places(things, marks), size_error_pct=max(map(abs, off)))
     report = dict(name=name, option=session.option, size_m=[round(v, 3) for v in final], measured_m=[round(v, 3) for v in room], note=note,
-                  not_seen_m2=round(float(unseen.sum() * 0.05 ** 2), 1), walkable_m2=fmap.meta["grid_free_m2"], things=things,
+                  not_seen_m2=round(float((unseen & in_view).sum() * 0.05 ** 2), 1), walkable_m2=fmap.meta["grid_free_m2"], things=things,
                   capture_to_room=np.round(to_room, 7).tolist(), first_after_s=round(time.time() - t0, 1))
     save = lambda: (out / "build.json").write_text(json.dumps(report, indent=1, ensure_ascii=False), encoding="utf-8")
     save()
