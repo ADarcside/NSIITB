@@ -33,6 +33,7 @@ class Aligned(NamedTuple):
     error_px: float                       # median error left in the photos
     details: int                          # details used
     ok: bool
+    zoom: float = 1.0                     # factor for the focal length of the photos
 
 
 # ---------- finding the same details ----------
@@ -172,10 +173,12 @@ def _turn(w):
 @nb.njit(cache=True, fastmath=True)
 def _build(r, c, x, start, cam, uv, z, f, soft, depth_sd, s, g, hinv, bp, w_all):
     """Normal equations with the points taken out (Schur complement). Camera frame: x right, y down, z forward.
-    r (n,3,3) world to camera, c (n,3) camera centres, x (m,3) points; returns the robust cost."""
+    r (n,3,3) world to camera, c (n,3) camera centres, x (m,3) points; the last unknown is a common factor on all focal lengths
+    (its logarithm). Returns the robust cost."""
     cost, jc, jp, e = 0.0, np.zeros((3, 6)), np.zeros((3, 3)), np.zeros(3)
+    lens, jf = len(s) - 1, np.zeros(2)
     for p in range(len(x)):
-        h, b = np.zeros((3, 3)), np.zeros(3)
+        h, b, hf = np.zeros((3, 3)), np.zeros(3), np.zeros(3)
         a0, a1 = start[p], start[p + 1]
         for o in range(a0, a1):
             i = cam[o]
@@ -217,6 +220,15 @@ def _build(r, c, x, start, cam, uv, z, f, soft, depth_sd, s, g, hinv, bp, w_all)
                     jc[2, 3 + k] = -jp[2, k]
                 m = 3
             w_all[o] = wt
+            jf[0], jf[1] = q0 * fz, q1 * fz
+            s[lens, lens] += wt * (jf[0] ** 2 + jf[1] ** 2)
+            g[lens] += wt * (jf[0] * e[0] + jf[1] * e[1])
+            for u in range(3):
+                hf[u] += wt * (jf[0] * jp[0, u] + jf[1] * jp[1, u])
+            for u in range(6):
+                t = wt * (jf[0] * jc[0, u] + jf[1] * jc[1, u])
+                s[6 * i + u, lens] += t
+                s[lens, 6 * i + u] += t
             for u in range(3):
                 for v in range(3):
                     t = 0.0
@@ -246,6 +258,9 @@ def _build(r, c, x, start, cam, uv, z, f, soft, depth_sd, s, g, hinv, bp, w_all)
             h[k, k] += 0.01                                            # any more would hold the scale of the whole room back
         hi = np.linalg.inv(h)
         bp[p, :3] = hi @ b
+        hfi = hi @ hf
+        s[lens, lens] -= (hf * hfi).sum()
+        g[lens] -= (hfi * b).sum()
         for o in range(a0, a1):
             if w_all[o] == 0:
                 continue
@@ -256,6 +271,12 @@ def _build(r, c, x, start, cam, uv, z, f, soft, depth_sd, s, g, hinv, bp, w_all)
                 for k in range(3):
                     t += wh[u, k] * b[k]
                 g[6 * i + u] -= t
+            for u in range(6):
+                t = 0.0
+                for k in range(3):
+                    t += hinv[o, u, k] * hfi[k]
+                s[6 * i + u, lens] -= t
+                s[lens, 6 * i + u] -= t
             for q in range(a0, a1):
                 if w_all[q] == 0:
                     continue
@@ -267,6 +288,7 @@ def _build(r, c, x, start, cam, uv, z, f, soft, depth_sd, s, g, hinv, bp, w_all)
         for u in range(3):
             for v in range(3):
                 bp[p, 3 + 3 * u + v] = hi[u, v]
+            bp[p, 12 + u] = hfi[u]
     return cost
 
 
@@ -281,7 +303,7 @@ def _points(start, cam, hcp, bp, w_all, step, x):
                     for u in range(6):
                         t[v] += hcp[o, u, v] * step[6 * cam[o] + u]
         for u in range(3):
-            d = -bp[p, u]
+            d = -bp[p, u] - bp[p, 12 + u] * step[len(step) - 1]
             for v in range(3):
                 d -= bp[p, 3 + 3 * u + v] * t[v]
             x[p, u] += min(0.5, max(-0.5, d))
@@ -294,10 +316,11 @@ def _log(r: np.ndarray) -> np.ndarray:
 
 
 def adjust(r: np.ndarray, c: np.ndarray, x: np.ndarray, start: np.ndarray, cam: np.ndarray, uv: np.ndarray, z: np.ndarray,
-           f: np.ndarray, steps: np.ndarray, down: np.ndarray, rounds: Sequence[float] = (24, 24, 12, 12, 6, 6, 3, 3, 2, 2, 2, 2), loose: float = 4.0
-           ) -> Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+           f: np.ndarray, steps: np.ndarray, down: Optional[np.ndarray], rounds: Sequence[float] = (24, 24, 12, 12, 6, 6, 3, 3, 2, 2, 2, 2), loose: float = 4.0,
+           lens_sd: float = 0.004) -> Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, float]:
     """Bundle adjustment. steps: rows (i, j) of photos that follow each other in the same part; down (n, 3): gravity as each
-    camera measured it. Returns turns, centres, points and the weight that every observation kept."""
+    camera measured it, or None; lens_sd: how sure the focal length is. Returns turns, centres, points, the weight that every
+    observation kept, and the factor by which all focal lengths had to change."""
     n = len(r)
     r, c, x = r.copy(), c.copy(), x.copy()
     i, j = steps[:, 0], steps[:, 1]
@@ -305,12 +328,12 @@ def adjust(r: np.ndarray, c: np.ndarray, x: np.ndarray, start: np.ndarray, cam: 
     rel_t = np.einsum("nij,nj->ni", r[i], c[j] - c[i])
     dist = np.linalg.norm(rel_t, axis=1)
     wt_t, wt_r = 1 / (0.006 + 0.012 * dist) ** 2, 1 / np.radians(0.25) ** 2
-    hcp, bp, w_all = np.zeros((len(cam), 6, 3)), np.zeros((len(x), 12)), np.zeros(len(cam))
-    eye = np.eye(3)
+    hcp, bp, w_all = np.zeros((len(cam), 6, 3)), np.zeros((len(x), 15)), np.zeros(len(cam))
+    eye, lens = np.eye(3), 0.0
     for soft in rounds:
-        s, g = np.zeros((6 * n, 6 * n)), np.zeros(6 * n)
+        s, g = np.zeros((6 * n + 1, 6 * n + 1)), np.zeros(6 * n + 1)
         # the phone's depth helps to begin with, but at edges it is too short: the steps between photos set the scale in the end
-        _build(r, c, x, start, cam, uv, z, f, float(soft), 0.06 if soft > 6 else loose, s, g, hcp, bp, w_all)
+        _build(r, c, x, start, cam, uv, z, f * np.exp(lens), float(soft), 0.06 if soft > 6 else loose, s, g, hcp, bp, w_all)
         # steps between photos: turn error seen from camera j, move error seen from camera i
         now_r = np.einsum("nij,nkj->nik", r[j], r[i])
         er = _log(np.einsum("nij,nkj->nik", now_r, rel_r))
@@ -333,19 +356,22 @@ def adjust(r: np.ndarray, c: np.ndarray, x: np.ndarray, start: np.ndarray, cam: 
         # gravity: the phone knows which way is down to half a degree
         d = np.einsum("nij,j->ni", r, np.array([0.0, -1, 0]))
         wg = 1 / np.radians(0.5) ** 2
-        for q in range(n):
+        for q in range(n if down is not None else 0):
             k = np.array([[0, -d[q, 2], d[q, 1]], [d[q, 2], 0, -d[q, 0]], [-d[q, 1], d[q, 0], 0]])
             s[6 * q:6 * q + 3, 6 * q:6 * q + 3] += wg * k.T @ k
             g[6 * q:6 * q + 3] += wg * -k.T @ (d[q] - down[q])
         s[:6, :6] += np.eye(6) * 1e8                                   # the first photo stays where it is
+        s[-1, -1] += 1 / lens_sd ** 2
+        g[-1] += lens / lens_sd ** 2
         s[np.arange(6 * n), np.arange(6 * n)] *= 1 + 1e-6
         step = -np.linalg.solve(s, g)
         step = np.clip(step, -0.35, 0.35)
         _points(start, cam, hcp, bp, w_all, step, x)
         for q in range(n):
             r[q] = _turn(step[6 * q:6 * q + 3]) @ r[q]
-        c += step.reshape(n, 6)[:, 3:]
-    return r, c, x, w_all
+        c += step[:-1].reshape(n, 6)[:, 3:]
+        lens += step[-1]
+    return r, c, x, w_all, float(np.exp(lens))
 
 
 # ---------- correcting depth ----------
@@ -477,10 +503,11 @@ def align_by_photos(frames: Sequence[Frame], log: Log = lambda text: None) -> Al
     q = np.nonzero(part[1:] == part[:-1])[0]
     steps = np.stack([q, q + 1], 1)
     down = np.einsum("nij,j->ni", r, np.array([0.0, -1, 0]))
-    r2, c2, x2, kept = adjust(r, c, x, start, cam.astype(np.int64), uv.astype(np.float64), z, f, steps, down)
+    r2, c2, x2, _, zoom = adjust(r, c, x, start, cam.astype(np.int64), uv.astype(np.float64), z, f, steps, down)
 
     p = np.repeat(np.arange(len(x2)), np.diff(start))
     v = np.einsum("nij,nj->ni", r2[cam], x2[p] - c2[cam])
+    f = f * zoom
     e = np.linalg.norm(v[:, :2] / v[:, 2:] * f[cam, None] - uv, axis=1)
     good = (e < 3) & (v[:, 2] > 0.1)
     fixed = np.tile(np.eye(4), (len(fs), 1, 1))
@@ -501,8 +528,8 @@ def align_by_photos(frames: Sequence[Frame], log: Log = lambda text: None) -> Al
 
     moved = float(np.median(np.linalg.norm(c2 - c, axis=1)))
     log(f"{len(x2):,} details in {len(fs)} photos: positions moved by {100 * moved:.1f} cm, {np.median(e[good]):.1f} pixels left, "
-        f"depth was off by {100 * (1 / base - 1):+.1f} percent")
-    return Aligned(*spread(frames, photo, all_poses, fixed, stretch), moved, float(np.median(e[good])), len(x2), True)
+        f"depth was off by {100 * (1 / base - 1):+.1f} percent, focal length by {100 * (zoom - 1):+.2f}")
+    return Aligned(*spread(frames, photo, all_poses, fixed, stretch), moved, float(np.median(e[good])), len(x2), True, zoom)
 
 
 def spread(frames: Sequence[Frame], photo: Sequence[int], old: np.ndarray, new: np.ndarray, stretch: np.ndarray
