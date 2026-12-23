@@ -97,7 +97,7 @@ def load_packed(path: Union[str, Path]) -> Packed:
 def save_packed(path: Union[str, Path], p: Packed) -> None:
     """SPZ version 3, the one the viewer reads."""
     head = struct.pack("<IIIBBBB", 0x5053474E, 3, len(p.pos), p.degree, p.frac, 0, 0)
-    Path(path).write_bytes(gzip.compress(b"".join([head, *(v.tobytes() for v in p[2:])]), 6))
+    Path(path).write_bytes(gzip.compress(b"".join([head, *(v.tobytes() for v in p[2:])]), 6, mtime=0))
 
 
 def unpack(p: Packed, sh: bool = False) -> Splats:

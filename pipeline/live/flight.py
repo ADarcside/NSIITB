@@ -22,7 +22,7 @@ from pipeline.live.livemap import LiveMap
 from pipeline.live.mission import DroneState, Mission, Order, Point
 from pipeline.live.scene import Shape, room_state
 from pipeline.live.session import Writer
-from pipeline.live.simdrone import DEPTH, PHOTO, SimDrone
+from pipeline.live.simdrone import DEPTH, PHOTO, REACH, SimDrone
 
 TICK, SENSE = 0.1, 0.5                    # seconds between orders, and between looks
 APART, OFTEN = 0.35, 1.5                  # a new photo after so many metres, or seconds
@@ -34,7 +34,7 @@ class Flight:
         """pace: 1 is real time, 0 as fast as the computer can."""
         self.drone, self.size, self.pace = drone, [float(v) for v in size], pace
         self.writer = Writer(folder, "drone", name, self.size, "simulated drone", **about)
-        self.map = LiveMap(0.05, colour=False, far=5.0)
+        self.map = LiveMap(0.05, colour=False, far=REACH)
         self.lock = threading.Lock()                                   # the planner reads the map while the drone adds to it
         self.pool = ThreadPoolExecutor(1)
         self.mission = Mission(self._think, limit)

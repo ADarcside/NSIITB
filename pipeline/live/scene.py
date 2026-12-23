@@ -349,6 +349,18 @@ def unknown_floor(m: LiveMap, fit: sc.Fit, room: Sequence[float], least: float, 
     return np.stack([gx[blind], gz[blind]], 1)
 
 
+def behind(whole: Shape, made_up: np.ndarray, room: Sequence[float], cell: float = 0.1, reach: float = 0.75) -> np.ndarray:
+    """Made-up tiles with something measured close in front of them."""
+    out = np.zeros(len(made_up), bool)
+    for axis, at, side in planes(room):
+        off, others = (whole.xyz[:, axis] - at) * side, [k for k in range(3) if k != axis]
+        cells = np.floor(whole.xyz[:, others] / cell).astype(int) + 5000
+        key = cells[:, 0] * 10000 + cells[:, 1]
+        mine = made_up & (np.abs(off) < 0.03) & (whole.normal[:, axis] * side > 0.5)
+        out[mine] = np.isin(key[mine], np.unique(key[~made_up & (off > 0.1) & (off < reach)]))
+    return out
+
+
 def tidy(xyz: np.ndarray, unseen: np.ndarray, seen: np.ndarray) -> np.ndarray:
     """Single tiles that differ from most of their neighbours only make the wall look dirty."""
     from scipy.spatial import cKDTree
@@ -424,7 +436,7 @@ def build(session: Session, site: Union[str, Path], name: Optional[str] = None, 
     unseen = made_up & ~agreed                                         # nobody measured these, but photos show the rest of them
     unseen[made_up] = tidy(whole.xyz[made_up], unseen[made_up], seen[made_up])
     colour[unseen] = mark(Shape(*(v[unseen] for v in whole)))
-    in_view = known(m, fit, whole.xyz + 0.12 * whole.normal, least)[1] | known(m, fit, whole.xyz + 0.25 * whole.normal, least)[1]     # not behind something
+    open_ = ~behind(whole, made_up, room)                              # what stands behind furniture is not missing
     bare = ~seen & ~made_up                                            # measured, but no photo shows it: colour of the nearest
     if bare.any() and seen.any():
         from scipy.spatial import cKDTree
@@ -462,7 +474,7 @@ def build(session: Session, site: Union[str, Path], name: Optional[str] = None, 
                          sc.Fit(np.eye(4), 1.0, fit.found, fit.floor_rms, fit.wrong, fit.note), fmap, lite=lite,
                          pois=names.as_places(things, marks), size_error_pct=max(map(abs, off)))
     report = dict(name=name, option=session.option, size_m=[round(v, 3) for v in final], measured_m=[round(v, 3) for v in room], note=note,
-                  not_seen_m2=round(float((unseen & in_view).sum() * 0.05 ** 2), 1), taken_as_flat_m2=round(float((made_up & agreed).sum() * 0.05 ** 2), 1), walkable_m2=fmap.meta["grid_free_m2"], things=things,
+                  not_seen_m2=round(float((unseen & open_).sum() * 0.05 ** 2), 1), taken_as_flat_m2=round(float((made_up & agreed).sum() * 0.05 ** 2), 1), walkable_m2=fmap.meta["grid_free_m2"], things=things,
                   capture_to_room=np.round(to_room, 7).tolist(), first_after_s=round(time.time() - t0, 1))
     save = lambda: (out / "build.json").write_text(json.dumps(report, indent=1, ensure_ascii=False), encoding="utf-8")
     save()

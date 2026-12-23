@@ -32,7 +32,7 @@ BODY = 0.12                               # half of its width
 MINUTES = 8.0                             # one battery
 PHOTO = (320.0, 320.0, 320.0, 240.0, 640, 480)         # 90 x 74 degrees
 DEPTH = (80.0, 80.0, 80.0, 60.0, 160, 120)
-REACH = 5.0                               # the depth sensors see this far
+REACH = 8.0                               # the depth sensors see this far, although badly
 
 
 class Look(NamedTuple):
@@ -50,7 +50,10 @@ def solid_cubes(scene: Path) -> Tuple[np.ndarray, np.ndarray]:
     w2, h2 = w // 2 * 2, h // 2 * 2
     occ = occ[:, :h2, :w2].reshape(-1, h2 // 2, 2, w2 // 2, 2).any((2, 4))
     slab = np.ones((1, *occ.shape[1:]), bool)
-    return np.concatenate([slab, occ, slab]).transpose(2, 0, 1), np.array([grid["origin"][0], 0.0, grid["origin"][1]])
+    solid = np.concatenate([slab, occ, slab]).transpose(2, 0, 1)
+    part, _ = ndimage.label(solid, np.ones((3, 3, 3)))                 # crumbs in the air are faults of the scan
+    solid &= np.bincount(part.ravel())[part] >= 30
+    return solid, np.array([grid["origin"][0], 0.0, grid["origin"][1]])
 
 
 def outline(scene: Path) -> Tuple[List[float], np.ndarray]:

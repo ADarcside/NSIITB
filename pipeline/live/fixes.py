@@ -357,7 +357,7 @@ def replay(scene: Path, actions: Sequence[Dict[str, Any]]) -> List[str]:
             build["size_m"] = [round(v * factor, 3) for v in build["size_m"]]
     if build:
         build["things"] = known
-    write(scene, manifest, clouds, grid, places, build)
+    write(scene, manifest, clouds, grid, places, build, base if not actions else None)
     return failed
 
 
@@ -438,7 +438,9 @@ def resize(grid: Dict[str, Any], factor: float) -> Dict[str, Any]:
     return out
 
 
-def write(scene: Path, manifest: Dict[str, Any], clouds: Dict[str, Cloud], grid: Optional[Dict[str, Any]], places: Optional[Dict[str, Any]], build: Dict[str, Any]) -> None:
+def write(scene: Path, manifest: Dict[str, Any], clouds: Dict[str, Cloud], grid: Optional[Dict[str, Any]], places: Optional[Dict[str, Any]], build: Dict[str, Any],
+          untouched: Optional[Path] = None) -> None:
+    """untouched: nothing was changed, so the splats come from this folder as they are."""
     import hashlib
     new = []
 
@@ -453,8 +455,9 @@ def write(scene: Path, manifest: Dict[str, Any], clouds: Dict[str, Cloud], grid:
                     entry["gaussians"] = len(clouds[name].p.pos)
     text = lambda v, **k: (json.dumps(v, ensure_ascii=False, **k) + "\n").encode("utf-8")
     for name, c in clouds.items():
-        sc.save_packed(scene / (name + ".part"), c.p)
-        put(name, (scene / (name + ".part")).read_bytes())
+        if not untouched:
+            sc.save_packed(scene / (name + ".part"), c.p)
+        put(name, ((untouched / name) if untouched else scene / (name + ".part")).read_bytes())
     if grid:
         put("grid.json", text(grid))
     if places:
