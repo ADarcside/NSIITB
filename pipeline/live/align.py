@@ -17,6 +17,7 @@ from typing import Callable, Dict, List, NamedTuple, Optional, Sequence, Tuple
 import cv2
 import numba as nb
 import numpy as np
+from scipy.linalg import cho_factor, cho_solve
 
 from pipeline.live.livemap import LiveMap, _at, _slope
 from pipeline.live.session import Frame, read_picture
@@ -438,7 +439,10 @@ def adjust(r: np.ndarray, c: np.ndarray, x: np.ndarray, start: np.ndarray, cam: 
         s[[-2, -1], [-2, -1]] += sure
         g[-2:] += lens * sure
         s[np.arange(6 * n), np.arange(6 * n)] *= 1 + damp
-        step = -np.linalg.solve(s, g)
+        try:
+            step = -cho_solve(cho_factor(s, overwrite_a=True, check_finite=False), g, check_finite=False)
+        except np.linalg.LinAlgError:                                  # too few details to hold a photo
+            break
         step = np.clip(step, -0.35, 0.35)
         _points(start, cam, hcp, bp, w_all, step, x)
         for q in range(n):

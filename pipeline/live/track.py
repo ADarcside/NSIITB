@@ -23,6 +23,8 @@ from pipeline.live.session import Frame, read_picture
 Log = Callable[[str], None]
 AFTER = (1, 2, 3, 5, 8, 12)               # photos that follow are compared at these distances
 ALIKE = 7                                 # and with this many others that look alike
+ENOUGH = 16                               # photos of one detail that are used when everything is solved together
+SMALL = 60                                   # up to this many photos everything is solved again after every step
 PIXELS = 2.5                              # a detail may be this far off (photo at 720 pixels)
 
 
@@ -122,6 +124,10 @@ class Map:
         count = np.bincount(self.point[rows], minlength=len(self.on))
         self.on &= count >= 2
         rows = rows[self.on[self.point[rows]]]
+        # in a slow film one detail shows in a hundred pictures: ENOUGH of them, evenly spread, say the same in a fraction of the time
+        count = count[self.point[rows]]
+        at = np.arange(len(rows)) - np.maximum.accumulate(np.where(np.r_[True, np.diff(self.point[rows]) != 0], np.arange(len(rows)), 0))
+        rows = rows[(count <= ENOUGH) | (at * ENOUGH // count != (at - 1) * ENOUGH // count)]
         who, cam = np.unique(self.cam[rows], return_inverse=True)
         name, p = np.unique(self.point[rows], return_inverse=True)
         start = np.r_[np.nonzero(np.r_[True, np.diff(p) != 0])[0], len(p)]
@@ -225,6 +231,7 @@ def begin(m: Map, rows: list, free: np.ndarray, tries: int = 60) -> bool:
 def grow(m: Map, log: Log) -> float:
     """Places all photos that can be placed. Returns the error left."""
     error, tried, thin = m.solve((8, 8, 4, 4), (0.02, 0.005)), {}, set()
+    solved = int(m.placed.sum())                                       # photos on the map when everything was last solved together
     while True:
         seen = np.bincount(m.cam[m.on[m.point]], minlength=len(m.placed)) * ~m.placed
         for i, at in tried.items():
@@ -237,11 +244,12 @@ def grow(m: Map, log: Log) -> float:
             seen[list(thin)] = 0
             i = int(np.argmax(seen))
             if n < 12 or seen[i] < 12:
-                return error
+                return error if n == solved else m.solve((6, 6, 3, 3), (0.3, 0.06))
             thin.add(i)
             if m.place(i, 11, 0.6):
                 m.add_points()
-                error = m.solve((3, 3, 2, 2), (0.3, 0.06))
+                if n < SMALL:
+                    error, solved = m.solve((3, 3, 2, 2), (0.3, 0.06)), n + 1
                 m.placed[i] = (m.on[m.point] & m.fine & (m.cam == i)).sum() >= 10
                 tried.clear()
             continue
@@ -256,8 +264,9 @@ def grow(m: Map, log: Log) -> float:
             continue
         m.add_points()
         n += new
-        error = m.solve((6, 6, 3, 3), (0.02, 0.005) if n < 8 else (0.15, 0.03) if n < 20 else (0.3, 0.06))
-        m.add_points()
+        if n < SMALL or n > 1.15 * solved:                             # a few photos more hardly change a big map
+            error, solved = m.solve((6, 6, 3, 3), (0.02, 0.005) if n < 8 else (0.15, 0.03) if n < 20 else (0.3, 0.06)), n
+            m.add_points()
 
 
 def join(a: Map, b: Map) -> bool:
