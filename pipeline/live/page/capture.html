@@ -1,0 +1,27 @@
+<!DOCTYPE html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, viewport-fit=cover" />
+    <meta name="theme-color" content="#0a0a0c" />
+    <meta name="color-scheme" content="dark" />
+    <title>Namma Space - film a room</title>
+    <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='6' fill='%230a0a0c'/%3E%3Cpath d='M7 25V7l18 18V7' fill='none' stroke='%23ffd700' stroke-width='4' stroke-linejoin='round'/%3E%3C/svg%3E" />
+    <link rel="stylesheet" href="capture/style.css" />
+  </head>
+  <body>
+    <canvas id="gl"></canvas>
+    <main id="page"></main>
+    <div id="hud" hidden>
+      <img id="ghost" alt="" hidden />
+      <div id="labels"></div>
+      <div id="ring" hidden></div>
+      <div id="arrow" hidden><svg viewBox="0 0 48 48"><path d="M24 6 L42 40 L24 31 L6 40 Z" /></svg></div>
+      <header><span id="saved">0:00</span><span id="gaps"></span></header>
+      <p id="say"></p>
+      <canvas id="plan" width="260" height="260"></canvas>
+      <footer id="buttons"></footer>
+    </div>
+    <script type="module" src="capture/app.js"></script>
+  </body>
+</html>

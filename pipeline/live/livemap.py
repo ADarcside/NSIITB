@@ -4,7 +4,7 @@ Namma Space: the live map. A room fills in on a 3D grid while a phone or a drone
 Every depth picture, with the camera's position, is added to a truncated signed distance field (TSDF): each small cube
 (voxel) keeps the average distance to the nearest surface. That gives free space, surfaces and unknown space at once,
 smooths out depth noise, and needs no size in advance, because cubes are stored in blocks that are added when seen.
-pipeline/live/page/livemap.js is the same map for the phone; tests/live checks that both give the same result.
+pipeline/live/page/capture/livemap.js is the same map for the phone; tests/live checks that both give the same result.
 
 World: metres, +Y up. Camera: looks along -Z, +Y up. Pose: camera to world, 4x4. Depth: metres along the camera axis.
 """

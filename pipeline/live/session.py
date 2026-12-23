@@ -87,11 +87,11 @@ class Writer:
         self.info = dict(schema_version=1, capture_id=capture_id or new_id(), option=option, name=name,
                          size_m=[float(v) for v in size] if size else None,
                          started_at=datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"), device=device, **more)
-        old, self.count = self.folder / "poses.jsonl", 0
+        old, self.count, self.known = self.folder / "poses.jsonl", 0, set()
         if old.exists():
             before = Session(self.folder, strict=False)
             self.info.update({k: before.info[k] for k in ("capture_id", "started_at") if k in before.info})
-            self.count = before.last
+            self.count, self.known = before.last, {f.i for f in before.frames}
             if old.stat().st_size and not old.read_bytes().endswith(b"\n"):
                 with open(old, "a", encoding="utf-8") as f:            # a line cut off by a crash
                     f.write("\n")
@@ -104,15 +104,22 @@ class Writer:
         write_whole(self.folder / "session.json", json.dumps(self.info, indent=2, ensure_ascii=False))
 
     def add(self, t: float, pose: Optional[np.ndarray], image: Union[bytes, np.ndarray, None] = None, k: Optional[Sequence[float]] = None,
-            depth: Union[bytes, np.ndarray, None] = None, kd: Optional[Sequence[float]] = None, part: int = 0) -> int:
-        """image: JPEG bytes or an RGB array; depth: PNG bytes or metres."""
+            depth: Union[bytes, np.ndarray, None] = None, kd: Optional[Sequence[float]] = None, part: int = 0,
+            i: Optional[int] = None) -> int:
+        """image: JPEG bytes or an RGB array; depth: PNG bytes or metres. i: the sender's own number of the picture; the same
+        number again (sent twice over a bad connection) changes nothing."""
         if image is not None and not isinstance(image, bytes):
             image = cv2.imencode(".jpg", cv2.cvtColor(image, cv2.COLOR_RGB2BGR), [cv2.IMWRITE_JPEG_QUALITY, 88])[1].tobytes()
         if depth is not None and not isinstance(depth, bytes):
             mm = np.clip(np.round(np.nan_to_num(depth) * 1000), 0, 65535).astype(np.uint16)
             depth = cv2.imencode(".png", mm, [cv2.IMWRITE_PNG_COMPRESSION, 1])[1].tobytes()
         with self._lock:
-            i = self.count = self.count + 1
+            if i is None:
+                i = self.count + 1
+            elif i in self.known:
+                return i
+            self.known.add(i)
+            self.count = max(self.count, i)
         img, dep = f"frames/{i:06d}.jpg" if image else None, f"depth/{i:06d}.png" if depth else None
         if image:
             (self.folder / img).write_bytes(image)
@@ -129,7 +136,7 @@ class Writer:
     def close(self, **more: Any) -> None:
         if not self._lines.closed:
             self._lines.close()
-            self.save_info(frames=self.count, done=True, **more)
+            self.save_info(frames=len(self.known), done=True, **more)
 
 
 class Session:

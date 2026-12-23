@@ -1,7 +1,7 @@
 /** Runs the phone's live map in Node on frames written by tests/pipeline/test_live_map.py and prints what it found. */
 import fs from 'node:fs';
-import { CELLS, LiveMap } from '../../pipeline/live/page/livemap.js';
-import { findOutline, gaps, hint, survey } from '../../pipeline/live/page/guide.js';
+import { CELLS, LiveMap } from '../../pipeline/live/page/capture/livemap.js';
+import { findOutline, gaps, hint, survey } from '../../pipeline/live/page/capture/guide.js';
 
 const job = JSON.parse(fs.readFileSync(process.argv[2] + '.json')), raw = fs.readFileSync(process.argv[2] + '.bin');
 const { w, h, kd, poses, size } = job, map = new LiveMap({ voxel: job.voxel });

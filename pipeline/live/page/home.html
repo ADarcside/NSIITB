@@ -1,0 +1,29 @@
+<!DOCTYPE html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <meta name="color-scheme" content="dark" />
+    <title>Namma Space</title>
+    <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='6' fill='%230a0a0c'/%3E%3Cpath d='M7 25V7l18 18V7' fill='none' stroke='%23ffd700' stroke-width='4' stroke-linejoin='round'/%3E%3C/svg%3E" />
+    <link rel="stylesheet" href="laptop.css" />
+  </head>
+  <body>
+    <header class="top"><b>NAMMA SPACE</b><button class="quiet" id="quit">Quit</button></header>
+    <main>
+      <section>
+        <h1>Capture a room</h1>
+        <div class="ways">
+          <button data-way="phone"><b>Phone</b><span>Walk through the room with an Android phone</span></button>
+          <button data-way="drone"><b>Drone <em>simulation</em></b><span>Give it the plan and a time limit, press start</span></button>
+          <button data-way="video"><b>Old video</b><span>Any recording you already have</span></button>
+          <button data-way="scan"><b>Scan file</b><span>.ply or .spz from another app</span></button>
+        </div>
+        <div id="way"></div>
+      </section>
+      <section id="work" hidden><h2>Being built</h2><div id="jobs"></div></section>
+      <section><h2>Rooms</h2><div id="rooms"></div></section>
+    </main>
+    <script type="module" src="home.js"></script>
+  </body>
+</html>
