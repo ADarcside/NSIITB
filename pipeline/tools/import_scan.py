@@ -68,6 +68,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     ap.add_argument("--up", default="auto", choices=["auto", "x", "y", "z", "-x", "-y", "-z"])
     ap.add_argument("--flip", action="store_true")
     a = ap.parse_args(argv)
+    sc.plain_output()
     try:
         import_scan(a.scan, a.site, a.name, a.kind, a.size, a.up, a.flip)
     except sc.ScanError as e:

@@ -21,10 +21,10 @@ from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional
 
 from pipeline.live.session import CaptureError, Session, new_id, unpack, write_whole
-from pipeline.scan import ScanError
+from pipeline.scan import ScanError, plain_output
 
 ROOT = Path(__file__).resolve().parents[2]
-SILENT = 25.0                             # seconds without a sign of life: the job was stopped
+SILENT = 90.0                             # seconds without a sign of life: the job was stopped (the very first run is slow)
 
 # what a log line means for the operator, and how far the work is
 STEPS = (
@@ -134,9 +134,15 @@ KINDS: Dict[str, Callable[..., Path]] = dict(capture=capture, recording=recordin
 
 
 def main(argv: Optional[List[str]] = None) -> int:
+    plain_output()
     folder = Path((argv or sys.argv[1:])[0])
     state = State(folder)
     d = state.data
+    me = (d["started"], d["id"])
+    while any(j["state"] in ("waiting", "running") and (j["started"], j["id"]) < me for j in read(folder.parent.parent)):
+        state.set(state="waiting", text="Waiting for the room before this one")
+        time.sleep(1)
+    state.set(state="running", text="Starting")
     try:
         out = KINDS[d["kind"]](state, Path(d["site"]), d["name"], **d["args"])
         state.end(state="done", scene=out.name, text="Ready")

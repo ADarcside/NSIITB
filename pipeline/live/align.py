@@ -19,7 +19,7 @@ import numba as nb
 import numpy as np
 
 from pipeline.live.livemap import LiveMap, _at, _slope
-from pipeline.live.session import Frame
+from pipeline.live.session import Frame, read_picture
 
 LONG = 720                                # photos are searched at this size (long side)
 PER_PHOTO = 1100                          # details kept per photo
@@ -41,7 +41,7 @@ class Aligned(NamedTuple):
 
 def find_details(frame: Frame) -> Tuple[np.ndarray, np.ndarray, float]:
     """Positions (full-size pixels), descriptors, and the scale the photo was searched at."""
-    grey = cv2.imread(str(frame.image), cv2.IMREAD_GRAYSCALE)
+    grey = read_picture(frame.image, cv2.IMREAD_GRAYSCALE)
     if grey is None:
         return np.zeros((0, 2), np.float32), np.zeros((0, 128), np.float32), 1.0
     s = min(1.0, LONG / max(grey.shape))
@@ -63,6 +63,44 @@ def find_details(frame: Frame) -> Tuple[np.ndarray, np.ndarray, float]:
     points, d = sift.compute(grey, [points[i] for i in keep])
     d = np.sqrt(d / np.maximum(d.sum(1, keepdims=True), 1e-9)).astype(np.float32)                        # RootSIFT
     return ((np.array([p.pt for p in points], np.float32) + 0.5) / s).reshape(-1, 2), d, s
+
+
+Found = Tuple[np.ndarray, np.ndarray, float]
+
+
+def in_parallel(what: Callable, items: Sequence) -> list:
+    threads = cv2.getNumThreads()
+    cv2.setNumThreads(1)
+    try:
+        with ThreadPoolExecutor(max(1, min(8, os.cpu_count() or 1))) as pool:
+            return list(pool.map(what, items))
+    finally:
+        cv2.setNumThreads(threads)
+
+
+def all_details(frames: Sequence[Frame]) -> List[Found]:
+    return in_parallel(find_details, frames)
+
+
+def compare_all(found: Sequence[Found], pairs: Sequence[Tuple[int, int]], k: Sequence[np.ndarray], least: int = 15) -> list:
+    return in_parallel(lambda p: compare(found[p[0]], found[p[1]], k[p[0]], k[p[1]], least), pairs)
+
+
+def alike(found: Sequence[Tuple[np.ndarray, np.ndarray, float]], words: int = 64) -> np.ndarray:
+    """How much every photo looks like every other one (each detail is compared with typical details, the rest is summed up)."""
+    every = [d[1] for d in found]
+    pool = np.concatenate([d[:: max(1, len(d) // 120)] for d in every if len(d)])
+    cv2.setRNGSeed(1)
+    _, _, centre = cv2.kmeans(pool[:20000], words, None, (cv2.TERM_CRITERIA_MAX_ITER, 12, 0), 1, cv2.KMEANS_PP_CENTERS)
+    out = np.zeros((len(every), words * pool.shape[1]), np.float32)
+    for i, d in enumerate(every):
+        if len(d):
+            near = (d @ centre.T - 0.5 * (centre ** 2).sum(1)).argmax(1)
+            v = np.zeros((words, d.shape[1]), np.float32)
+            np.add.at(v, near, d - centre[near])
+            v /= np.linalg.norm(v, axis=1, keepdims=True) + 1e-6
+            out[i] = (v / (np.linalg.norm(v) + 1e-6)).ravel()
+    return out @ out.T
 
 
 def spots(frames: Sequence[Frame], poses: np.ndarray) -> np.ndarray:
@@ -95,7 +133,7 @@ def pairs_to_compare(frames: Sequence[Frame], poses: np.ndarray, others: int = 9
             with np.errstate(divide="ignore", invalid="ignore"):
                 a, b = v[..., 0] / z * k[:, None, 0] / k[:, None, 4], v[..., 1] / z * k[:, None, 1] / k[:, None, 5]
             share = ((z > 0.2) & (np.abs(a) < 0.55) & (np.abs(b) < 0.55)).mean(1)
-            share = np.where((look @ look[i] > 0.6) & (part == part[i]), share, 0)
+            share = np.where(look @ look[i] > 0.6, share, 0)
         else:
             share = np.zeros(n)
         for j in (i + 1, i + 2, i + 4):
@@ -129,8 +167,8 @@ def compare(a: Tuple[np.ndarray, np.ndarray, float], b: Tuple[np.ndarray, np.nda
         return None
     pa, pb = (a[0][i] - ka[2:4]) / ka[:2], (b[0][j] - kb[2:4]) / kb[:2]
     try:
-        e, ok = cv2.findEssentialMat(pa.astype(np.float64), pb.astype(np.float64), np.eye(3), cv2.RANSAC, 0.999,
-                                     1.6 / (0.5 * (ka[0] + kb[0])), maxIters=400)
+        e, ok = cv2.findEssentialMat(pa.astype(np.float64), pb.astype(np.float64), np.eye(3), cv2.USAC_FAST, 0.999,
+                                     1.6 / (0.5 * (ka[0] + kb[0])), maxIters=1000)
     except cv2.error:
         return None
     if e is None or ok is None or int(ok.sum()) < max(least, 0.35 * len(i)):
@@ -426,10 +464,101 @@ def fit_stretch(ratio: np.ndarray, x: np.ndarray, y: np.ndarray, base: float) ->
 
 # ---------- the whole step ----------
 
-def align(frames: Sequence[Frame], log: Log = lambda text: None) -> Aligned:
+def join_parts(frames: Sequence[Frame], known: Optional[Dict[str, Sequence[float]]] = None, log: Log = lambda text: None
+               ) -> Tuple[List[Frame], Dict[int, Found], float]:
+    """An interrupted recording has parts, each with its own origin. They are put together by photos that show the same things
+    (their depth gives the distance), or else where the phone thought it was (known: part to 16 numbers, column by column).
+    Returns the frames in one world, the details found on the way, and the seconds that could not be placed."""
+    parts = {p: [i for i, f in enumerate(frames) if f.part == p] for p in sorted({f.part for f in frames})}
+    if len(parts) < 2:
+        return list(frames), {}, 0.0
+    fs = [f for f in frames if f.image]
+    found = all_details(fs) if len(fs) > 1 else []
+    links: Dict[Tuple[int, int], List[Tuple[float, np.ndarray, np.ndarray, int]]] = {}
+    if sum(len(d[0]) for d in found) > 500:
+        look, part = alike(found), np.array([f.part for f in fs])
+        pairs = set()
+        for i in range(len(fs)):
+            for p in parts:
+                if p != fs[i].part:
+                    j = np.nonzero(part == p)[0]
+                    pairs |= {(min(i, int(q)), max(i, int(q))) for q in j[np.argsort(-look[i, j])[:3]] if look[i, q] > 0.02}
+        todo = sorted(pairs, key=lambda q: -look[q])[:80 * len(parts)]
+        for (i, j), m in zip(todo, compare_all(found, todo, [f.k for f in fs])):
+            for a, b, rows in ((i, j, m), (j, i, None if m is None else m[:, ::-1])):
+                got = None if rows is None else _seen_from(fs[a], fs[b], found[a][0][rows[:, 0]], found[b][0][rows[:, 1]])
+                if got:
+                    links.setdefault((fs[a].part, fs[b].part), []).append(got)
+    # the biggest part first, then always the part with the surest link to what is there
+    world: Dict[int, np.ndarray] = {max(parts, key=lambda p: len(parts[p])): np.eye(4)}
+    while len(world) < len(parts):
+        best = max(((*_agree(rows), a, b) for (a, b), rows in links.items() if a in world and b not in world),
+                   key=lambda t: t[0], default=(0, None, 0, 0))
+        if best[0] < 25:
+            break
+        world[best[3]] = world[best[2]] @ best[1]
+    base = np.eye(4)
+    given = {0: np.eye(4), **{int(p): np.array(m, float).reshape(4, 4).T for p, m in (known or {}).items()}}
+    sure = next((p for p in world if p in given), None)
+    if sure is not None:
+        base = world[sure] @ np.linalg.inv(given[sure])
+    guessed = [p for p in parts if p not in world and p in given and sure is not None]
+    world.update({p: base @ given[p] for p in guessed})
+    lost = [p for p in parts if p not in world]
+    seconds = sum(frames[parts[p][-1]].t - frames[parts[p][0]].t for p in lost)
+    log(f"{len(parts)} parts: {len(world) - len(guessed)} put together by their photos, {len(guessed)} by the phone, "
+        f"{len(lost)} left out ({seconds:.0f} s)")
+    return ([f._replace(pose=world[f.part] @ f.pose) for f in frames if f.part in world], {f.i: d for f, d in zip(fs, found)}, seconds)
+
+
+def _seen_from(a: Frame, b: Frame, pa: np.ndarray, pb: np.ndarray) -> Optional[Tuple[float, np.ndarray, np.ndarray, int]]:
+    """Where photo b was taken in the world of photo a, from details with a depth in photo a: heading of world b in world a, the
+    camera position in both worlds, and the number of details that agree."""
+    d = a.read_depth()
+    if d is None:
+        return None
+    q = (pa - a.k[2:4]) / a.k[:2]
+    c, r = (np.floor(q[:, i] * a.kd[i] + a.kd[2 + i]).astype(int).clip(0, d.shape[1 - i] - 1) for i in (0, 1))
+    z = d[r, c]
+    ok = z > 0
+    if ok.sum() < 12:
+        return None
+    x = np.stack([q[ok, 0] * z[ok], -q[ok, 1] * z[ok], -z[ok]], 1) @ a.pose[:3, :3].T + a.pose[:3, 3]
+    done, turn, move, good = cv2.solvePnPRansac(x, pb[ok].astype(np.float64), np.array([[b.k[0], 0, b.k[2]], [0, b.k[1], b.k[3]], [0, 0, 1]]), None,
+                                                iterationsCount=500, reprojectionError=12 * max(b.k[4:6]) / 960, flags=cv2.SOLVEPNP_EPNP)
+    if not done or good is None or len(good) < 10:
+        return None
+    r = cv2.Rodrigues(turn)[0]
+    here = -r.T @ move.ravel()                                         # camera b in world a
+    m = (r.T * [1, -1, -1]) @ b.pose[:3, :3].T                         # world b to world a: only a turn around the vertical
+    if m[1, 1] < np.cos(np.radians(6)):
+        return None
+    return float(np.arctan2(m[0, 2] - m[2, 0], m[0, 0] + m[2, 2])), here, b.pose[:3, 3], len(good)
+
+
+def _agree(rows: List[Tuple[float, np.ndarray, np.ndarray, int]]) -> Tuple[int, Optional[np.ndarray]]:
+    """The placement that most photo pairs agree on, and how many details speak for it."""
+    best: Tuple[int, Optional[np.ndarray]] = (0, None)
+    turn = lambda a: np.array([[np.cos(a), 0, np.sin(a)], [0, 1, 0], [-np.sin(a), 0, np.cos(a)]])
+    for angle, here, there, _ in rows:
+        move = here - turn(angle) @ there
+        with_it = [q for q in rows if abs(np.angle(np.exp(1j * (q[0] - angle)))) < np.radians(8)
+                   and np.linalg.norm(turn(angle) @ q[2] + move - q[1]) < 0.4]
+        score = sum(q[3] for q in with_it) if len(with_it) > 1 else 0
+        if score > best[0]:
+            w = np.array([q[3] for q in with_it], float)
+            a = float(np.angle(np.sum(w * np.exp(1j * np.array([q[0] for q in with_it])))))
+            m = np.eye(4)
+            m[:3, :3] = turn(a)
+            m[:3, 3] = np.sum([v * (q[1] - turn(a) @ q[2]) for v, q in zip(w, with_it)], axis=0) / w.sum()
+            best = (int(score), m)
+    return best
+
+
+def align(frames: Sequence[Frame], log: Log = lambda text: None, known: Optional[Dict[int, Found]] = None) -> Aligned:
     """Corrected camera positions and depth factors for all frames of a recording (with and without a photo). Uses the photos if
     they can be matched, else the depth alone, and keeps a result only if the depth pictures fit together better than before."""
-    found = align_by_photos(frames, log)
+    found = align_by_photos(frames, log, known)
     if found.ok:
         before, after = agreement(frames, None), agreement(frames, found)
         log(f"depth within 3 cm of the map: {100 * before:.0f} -> {100 * after:.0f} percent")
@@ -448,8 +577,10 @@ def agreement(frames: Sequence[Frame], fix: Optional[Aligned]) -> float:
     m, pictures = LiveMap(0.05, colour=False), []
     for i in use:
         f = frames[i] if fix is None else frames[i]._replace(pose=fix.poses[i], stretch=fix.stretch[i])
-        pictures.append((f.read_depth(), f.pose, f.kd))
-        m.add(*pictures[-1])
+        d = f.read_depth()
+        if d is not None:
+            pictures.append((d, f.pose, f.kd))
+            m.add(*pictures[-1])
     pts = []
     for d, pose, kd in pictures:
         r, c = np.mgrid[3:d.shape[0]:7, 3:d.shape[1]:7]
@@ -464,23 +595,16 @@ def agreement(frames: Sequence[Frame], fix: Optional[Aligned]) -> float:
     return float(near[1] / len(pts))
 
 
-def align_by_photos(frames: Sequence[Frame], log: Log = lambda text: None) -> Aligned:
+def align_by_photos(frames: Sequence[Frame], log: Log = lambda text: None, known: Optional[Dict[int, Found]] = None) -> Aligned:
     all_poses = np.array([f.pose for f in frames])
     same = Aligned(all_poses, np.tile([1.0, 0, 0, 0, 0, 0], (len(frames), 1)), 0.0, 0.0, 0, False)
     photo = [i for i, f in enumerate(frames) if f.image]
     if len(photo) < 6:
         return same
     fs, poses = [frames[i] for i in photo], all_poses[photo].copy()
-    workers = max(1, min(8, os.cpu_count() or 1))
-    threads = cv2.getNumThreads()
-    cv2.setNumThreads(1)
-    try:
-        with ThreadPoolExecutor(workers) as pool:
-            found = list(pool.map(find_details, fs))
-            pairs = pairs_to_compare(fs, poses)
-            hits = list(pool.map(lambda p: compare(found[p[0]], found[p[1]], fs[p[0]].k, fs[p[1]].k), pairs))
-    finally:
-        cv2.setNumThreads(threads)
+    found = [known[f.i] for f in fs] if known else all_details(fs)
+    pairs = pairs_to_compare(fs, poses)
+    hits = compare_all(found, pairs, [f.k for f in fs])
     got = [(p, h) for p, h in zip(pairs, hits) if h is not None]
     log(f"{len(got)} of {len(pairs)} photo pairs match")
     if len(got) < len(photo) // 2:
@@ -492,7 +616,7 @@ def align_by_photos(frames: Sequence[Frame], log: Log = lambda text: None) -> Al
     k = np.array([f.k for f in fs])
     f = 0.5 * (k[:, 0] + k[:, 1])
     uv = (where - k[cam, 2:4]) / k[cam, :2] * f[cam, None]             # square pixels, centre at 0
-    z, even = np.zeros(len(used)), np.zeros(len(used), bool)
+    z, even = np.zeros(len(cam)), np.zeros(len(cam), bool)
     depth = [d.read_depth() for d in fs]
     for i, d in enumerate(depth):
         on = np.nonzero(cam == i)[0]
@@ -618,7 +742,8 @@ def _pull(points, node, sigma, shift, turn, pivot, table, tsdf, weight, voxel, t
 def align_by_map(frames: Sequence[Frame], log: Log = lambda text: None, rebuilds: int = 3) -> Aligned:
     """Corrects slow drift with the depth pictures alone: one shift and one turn per second, so that every second fits the map that
     all of them make together, and neighbouring seconds stay together."""
-    use = [i for i, f in enumerate(frames) if f.depth]
+    depth = {i: d for i, f in enumerate(frames) if f.depth for d in [f.read_depth()] if d is not None}
+    use = sorted(depth)
     poses = np.array([f.pose for f in frames])
     same = Aligned(poses, np.tile([1.0, 0, 0, 0, 0, 0], (len(frames), 1)), 0.0, 0.0, 0, False)
     if len(use) < 20:
@@ -629,7 +754,7 @@ def align_by_map(frames: Sequence[Frame], log: Log = lambda text: None, rebuilds
     names, node = np.unique(second, return_inverse=True)
     pts, own, far, pivot = [], [], [], np.zeros((len(names), 3))
     for i, k in zip(use, node):
-        d, kd = frames[i].read_depth(), frames[i].kd
+        d, kd = depth[i], frames[i].kd
         r, c = np.mgrid[2:d.shape[0]:4, 2:d.shape[1]:4]
         z = d[r, c]
         ok = (z > 0.3) & (z < 5)
@@ -659,7 +784,7 @@ def align_by_map(frames: Sequence[Frame], log: Log = lambda text: None, rebuilds
     for turn_no in range(rebuilds + 1):
         now, m = moved(), LiveMap(0.05, colour=False)
         for i in use:
-            m.add(frames[i].read_depth(), now[i], frames[i].kd)
+            m.add(depth[i], now[i], frames[i].kd)
         for solve in range(2):
             h, b, near = np.zeros((n, 4, 4)), np.zeros((n, 4)), np.zeros(2)
             _pull(points, own.astype(np.int64), sigma, shift, turn, pivot, m.table, m.tsdf[:m.n], m.weight[:m.n], m.voxel, m.trunc,

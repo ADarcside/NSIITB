@@ -22,6 +22,7 @@ import json
 import re
 import secrets
 import threading
+import time
 import zipfile
 from datetime import datetime, timezone
 from functools import lru_cache
@@ -39,6 +40,15 @@ class CaptureError(Exception):
     """The recording cannot be used; the message says why."""
 
 
+def read_picture(path: Union[str, Path], how: int = cv2.IMREAD_COLOR) -> Optional[np.ndarray]:
+    """As cv2.imread, which on Windows cannot open files in folders with other than English letters. None if it is no picture."""
+    try:
+        raw = np.fromfile(str(path), np.uint8)
+        return cv2.imdecode(raw, how) if len(raw) else None
+    except (OSError, cv2.error):
+        return None
+
+
 class Frame(NamedTuple):
     i: int
     t: float
@@ -53,7 +63,7 @@ class Frame(NamedTuple):
 
     def read_depth(self) -> Optional[np.ndarray]:
         """Metres, 0 = unknown."""
-        d = cv2.imread(str(self.depth), cv2.IMREAD_UNCHANGED) if self.depth else None
+        d = read_picture(self.depth, cv2.IMREAD_UNCHANGED) if self.depth else None
         if d is None or d.ndim != 2:
             return None
         d = d.astype(np.float32) / 1000.0
@@ -61,7 +71,7 @@ class Frame(NamedTuple):
 
     def read_image(self) -> Optional[np.ndarray]:
         """Colours in the order red, green, blue."""
-        b = cv2.imread(str(self.image), cv2.IMREAD_COLOR) if self.image else None
+        b = read_picture(self.image) if self.image else None
         if b is None:
             return None
         b = cv2.cvtColor(b, cv2.COLOR_BGR2RGB)
@@ -170,6 +180,8 @@ class Session:
         self.folder = Path(folder)
         try:
             self.info: Dict[str, Any] = json.loads((self.folder / "session.json").read_text(encoding="utf-8"))
+            if not isinstance(self.info, dict):
+                raise ValueError
         except (OSError, ValueError):
             self.info = dict(option="phone", name=self.folder.name, size_m=None)
         self.name = str(self.info.get("name") or self.folder.name)
@@ -221,9 +233,18 @@ class Session:
 
     def marks(self) -> List[Dict[str, Any]]:
         try:
-            return list(json.loads((self.folder / "marks.json").read_text(encoding="utf-8")))
-        except (OSError, ValueError, TypeError):
+            rows = json.loads((self.folder / "marks.json").read_text(encoding="utf-8"))
+        except (OSError, ValueError):
             return []
+        good = []
+        for r in rows if isinstance(rows, list) else []:
+            try:
+                p = np.array(r["position"], float)
+                if p.shape == (3,) and np.isfinite(p).all() and str(r["name"]).strip():
+                    good.append(dict(r, name=str(r["name"]).strip(), position=p.tolist()))
+            except (KeyError, TypeError, ValueError):
+                continue
+        return good
 
 
 def unpack(zip_path: Union[str, Path], into: Union[str, Path]) -> Path:
@@ -247,7 +268,14 @@ def write_whole(path: Path, text: str) -> None:
     """Never leaves half a file behind."""
     tmp = path.with_name(path.name + ".part")
     tmp.write_text(text, encoding="utf-8")
-    tmp.replace(path)
+    for left in range(40, -1, -1):
+        try:
+            tmp.replace(path)
+            return
+        except PermissionError:                                        # Windows, while somebody reads it
+            if not left:
+                raise
+            time.sleep(0.05)
 
 
 def _short(k: Optional[Sequence[float]]) -> Optional[List[float]]:

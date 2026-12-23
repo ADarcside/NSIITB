@@ -260,9 +260,11 @@ class LiveMap:
         bigger("seen_w", (cells,), np.float32)
         bigger("views", (cells,), np.uint16)
 
-    def add(self, depth: np.ndarray, pose: np.ndarray, kd: Sequence[float], rgb: Optional[np.ndarray] = None,
+    def add(self, depth: Optional[np.ndarray], pose: np.ndarray, kd: Sequence[float], rgb: Optional[np.ndarray] = None,
             k: Optional[Sequence[float]] = None) -> None:
         """depth (h, w) metres, 0 unknown; pose 4x4 camera to world; kd and k: fx, fy, cx, cy of depth and photo."""
+        if depth is None:                                              # a file that cannot be read
+            return
         z = cv2.medianBlur(depth.astype(np.float32), 3)
         z[depth <= 0] = 0
         pose = np.ascontiguousarray(pose, np.float64)

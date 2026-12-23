@@ -17,6 +17,8 @@ import webbrowser
 from pathlib import Path
 from typing import List, Optional
 
+from pipeline.scan import plain_output
+
 
 def main(argv: Optional[List[str]] = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -25,6 +27,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     ap.add_argument("--port", type=int, default=8000)
     ap.add_argument("--no-browser", action="store_true")
     a = ap.parse_args(argv)
+    plain_output()
     a.data.mkdir(parents=True, exist_ok=True)
     if sys.stdout is None or sys.stderr is None:                       # started by the desktop icon, without a console
         sys.stdout = sys.stderr = open(a.data / "program.log", "a", encoding="utf-8", buffering=1)

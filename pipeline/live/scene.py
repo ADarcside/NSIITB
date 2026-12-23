@@ -26,7 +26,7 @@ import numpy as np
 
 from pipeline import scan as sc
 from pipeline.live import details, names, paint
-from pipeline.live.align import align
+from pipeline.live.align import align, join_parts
 from pipeline.live.livemap import B, SPAN, LiveMap
 from pipeline.live.polish import Painter
 from pipeline.live.session import CaptureError, Frame, Session
@@ -380,9 +380,10 @@ def build(session: Session, site: Union[str, Path], name: Optional[str] = None, 
     def say(text: str) -> None:
         log(f"[{time.time() - t0:5.1f} s] {text}")
 
+    placed, details_, lost = join_parts(session.placed(), session.info.get("joins"), say)
+    session.frames = placed
     if exact:
-        placed = session.placed()
-        fixed = align(placed, say)
+        fixed = align(placed, say, details_)
         if fixed.ok:
             zoom = np.array([fixed.zoom, fixed.zoom, 1, 1, 1, 1])
             session.frames = [f._replace(pose=p, stretch=c, bend=fixed.bend, k=None if f.k is None else f.k * zoom,
@@ -393,16 +394,17 @@ def build(session: Session, site: Union[str, Path], name: Optional[str] = None, 
     m = fuse(session, 0.05)
     s, least = m.surface(0.6), 0.6
     fit = sc.solve(dict(xyz=s.xyz.astype(float), alpha=np.ones(len(s.xyz)), rgb=np.full((len(s.xyz), 3), 0.5)),
-                   up=np.array([0.0, 1, 0]))
+                   size if in_metres(s.xyz, size) else None, up=np.array([0.0, 1, 0]), metres=True)
     room = [float(v) for v in fit.found]
     say("measured {:.2f} x {:.2f} x {:.2f} m".format(*room))
     stretch, note = to_tape(room, size)
+    if lost > 1:
+        note = f"{note} {lost:.0f} seconds of the recording show nothing that the rest shows, so they were left out.".strip()
     if note:
         say(note)
     stretch = stretch[[0, 2, 1]]                                       # length, width, height to x, y, z
-    volume = room[0] * room[1] * room[2]
-    voxel = 0.025 if volume < 160 else 0.035 if volume < 600 else 0.05
-    if voxel < 0.05:
+    voxel = next((v for v in (0.025, 0.035, 0.05, 0.07) if len(s.xyz) * (0.05 / v) ** 2 < 1.6e6), 0.07)
+    if voxel != 0.05:
         m = fuse(session, voxel)
     shape, on = flatten(tiles(m, fit, least), room)
     keep = drop_specks(shape, on, voxel)
@@ -457,7 +459,10 @@ def build(session: Session, site: Union[str, Path], name: Optional[str] = None, 
                   capture_to_room=np.round(to_room, 7).tolist(), first_after_s=round(time.time() - t0, 1))
     save = lambda: (out / "build.json").write_text(json.dumps(report, indent=1, ensure_ascii=False), encoding="utf-8")
     save()
-    say(f"{name}: ready to walk, {len(first['xyz']):,} splats, walkable {fmap.meta['grid_free_m2']} m2, "
+    if fmap.meta["grid_free_m2"] < 0.5:
+        report["note"] = " ".join(filter(None, [note, "Hardly any floor was filmed, so there is nowhere to walk."]))
+        save()
+    say(f"{name}: ready to {'walk' if fmap.meta['grid_free_m2'] >= 0.5 else 'look at'}, {len(first['xyz']):,} splats, walkable {fmap.meta['grid_free_m2']} m2, "
         + (", ".join(t["name"] for t in things) or "nothing named") + f" ({out.name})")
     ready(out)
 
@@ -486,9 +491,17 @@ def together(a: sc.Splats, b: sc.Splats) -> sc.Splats:
     return {k: np.concatenate([a[k], b[k]]) for k in ("xyz", "alpha", "f0", "rgb", "size", "quat")}
 
 
+def in_metres(points: np.ndarray, size: Optional[Sequence[float]]) -> bool:
+    """Can these sizes belong to this recording at all? Sizes in feet cannot."""
+    if not size:
+        return False
+    high = np.ptp(np.percentile(points[:, 1], [1, 99]))
+    return bool(high < 1.2 * size[2] and size[2] < 2.5 * high)
+
+
 def to_tape(room: Sequence[float], size: Optional[Sequence[float]]) -> Tuple[np.ndarray, str]:
     """How much to stretch each side (length, width, height) so that the room has the size from the tape. The recording is only
-    corrected where both agree within 5 percent, or where all sides are off by the same share."""
+    corrected where both agree within 5 percent, or where all sides are off by the same small share."""
     if not size:
         return np.ones(3), ""
     given = np.array(size, float)
@@ -496,7 +509,11 @@ def to_tape(room: Sequence[float], size: Optional[Sequence[float]]) -> Tuple[np.
         given = given[[1, 0, 2]]                                       # length and width swapped
     ratio = given / np.array(room, float)
     if np.ptp(np.log(ratio)) < 0.04:
-        return ratio, ""
+        share = float(np.mean(ratio))
+        if abs(np.log(share)) < 0.12:                                  # no phone measures worse than that
+            return ratio, ""
+        hint = " Were they in feet?" if 2.9 < share < 3.7 else ""
+        return np.ones(3), f"The sizes you gave are {share:.2f} times what was measured.{hint} The measured sizes are used."
     fits = np.abs(ratio - 1) < 0.05
     if fits.all():
         return ratio, ""
@@ -515,6 +532,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     ap.add_argument("--size", type=float, nargs=3, metavar=("L", "W", "H"))
     ap.add_argument("--quick", action="store_true", help="only the first version: skip exact placing and the better picture")
     a = ap.parse_args(argv)
+    sc.plain_output()
     try:
         build(Session(a.capture), a.site, a.name, a.size, a.kind, exact=not a.quick, polish=0 if a.quick else 6)
     except (CaptureError, sc.ScanError) as e:

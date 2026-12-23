@@ -2,7 +2,7 @@
 Namma Space: read any 3D scan of a room, stand it upright, scale it and publish it as a scene the viewer can open.
 
 Reads Gaussian splats (.spz version 2 or 3, .ply) and plain point clouds (.ply). No COLMAP, no training.
-Used by pipeline/tools/import_scan.py (scan files), pipeline/live (phone, drone, old video) and pipeline/tools/quickfix.py.
+Used by pipeline/tools/import_scan.py (scan files), and pipeline/live (phone, drone, old video, quick fixes).
 
 World frame of a scene: metres, +Y up, floor at y=0, room centre at x=z=0, long side along x.
 """
@@ -14,12 +14,16 @@ import gzip
 import hashlib
 import itertools
 import json
+import os
+import secrets
 import shutil
 import struct
+import sys
 import time
+from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Dict, List, NamedTuple, Optional, Sequence, Tuple, Union
+from typing import Any, Dict, Iterator, List, NamedTuple, Optional, Sequence, Tuple, Union
 
 import cv2
 import numpy as np
@@ -30,6 +34,13 @@ C0 = 0.28209479            # first spherical harmonic, turns a splat colour into
 DENSITY = 12000            # splats per square metre of wall, floor and ceiling that the floor map expects
 
 Splats = Dict[str, np.ndarray]
+
+
+def plain_output() -> None:
+    """Windows consoles cannot show every letter: show a question mark then, and go on."""
+    for stream in (sys.stdout, sys.stderr):
+        if hasattr(stream, "reconfigure"):
+            stream.reconfigure(errors="replace")
 
 
 class ScanError(Exception):
@@ -323,6 +334,21 @@ def peaks(v, extent):
     return out
 
 
+def is_wall(along, axis, at, side):
+    """Is there really a wall (or ceiling) in this place: much of it covered with points, and nothing behind it?"""
+    if (side * (along[:, axis] - at) > 0.15).mean() > 0.015:
+        return False
+    on = along[np.abs(along[:, axis] - at) < 0.1]
+    cells = 1
+    where = np.zeros(len(on), int)
+    for k in {0, 1, 2} - {axis}:
+        a, b = np.percentile(along[:, k], [1, 99])
+        n = max(1, int((b - a) / 0.25))
+        where = where * n + ((on[:, k] - a) / (b - a) * n).astype(int).clip(0, n - 1)
+        cells *= n
+    return bool(len(np.unique(where)) > 0.35 * cells)
+
+
 def stretch(pair, ends, margin):
     """Move a wall out to where the points end, if the pair is clearly too short."""
     (a, b), (p, q) = pair, ends
@@ -332,11 +358,12 @@ def stretch(pair, ends, margin):
 
 
 def solve(scan: Splats, size: Optional[Sequence[float]] = None, flip: bool = False,
-          up: Optional[np.ndarray] = None, seed: int = 0) -> Fit:
+          up: Optional[np.ndarray] = None, seed: int = 0, metres: bool = False) -> Fit:
     """Find floor, walls and ceiling, and from them level, heading and scale.
 
-    size  length, width, height in metres from a tape or plan; None if the scan is already in metres
-    up    the scan's up direction, if known; flip turns the result upside down
+    size    length, width, height in metres from a tape or plan; None if the scan is already in metres
+    up      the scan's up direction, if known; flip turns the result upside down
+    metres  the scan is in metres and size is known too: the scale stays, and walls that were not filmed go where the tape says
     """
     rng = np.random.default_rng(seed)
     ok = scan["alpha"] > 0.5
@@ -383,7 +410,9 @@ def solve(scan: Splats, size: Optional[Sequence[float]] = None, flip: bool = Fal
         perms = [p for p in itertools.permutations(range(3)) if up is None or p[2] == 1]
         sides, rough = [0, 1, 2], None
         middle = np.array([np.subtract(*np.percentile(along[:, k], [95, 5])) for k in range(3)])
-        if (spread / middle).max() < 1.3:                              # clean scan: the points end at the walls
+        if metres:
+            perms, rough = sorted(perms, key=lambda p: np.abs(np.log(size / spread[list(p)])).sum()), 1.0
+        elif (spread / middle).max() < 1.3:                            # clean scan: the points end at the walls
             if up is None and size[2] < 0.88 * min(size[:2]):
                 perms = [p for p in perms if p[2] == np.argmin(spread)]
             best = (9e9,)
@@ -425,12 +454,24 @@ def solve(scan: Splats, size: Optional[Sequence[float]] = None, flip: bool = Fal
             want = size[k] if k != wrong else 0.98 * s * spread[i]     # do not use a wrong tape reading
             a, b = max(pairs[i], key=lambda t: t[2] ** 0.5 * bell(s * (t[1] - t[0]) / want, 0.12))[:2]
             gap = want / s - (b - a)
+            if metres and abs(gap) > 0.05 * want / s:                  # is the tape wrong, or was an end not filmed?
+                a, b = max(pairs[i], key=lambda t: t[2])[:2]
+                a, b = stretch((a, b), ends[i], 0.1) if k < 2 else (a, max(b, ends[i][1]))
+                gap = want / s - (b - a)
+                seen = [is_wall(along, i, e, d) for e, d in ((a, -1), (b, 1))]
+                if all(seen) or gap < 0:
+                    chosen[i] = (a, b)                                 # to_tape in the builder tells the person
+                    continue
+                if k == 2 or seen[0] != seen[1]:
+                    chosen[i] = (a, b + gap) if k == 2 or seen[0] else (a - gap, b)
+                    continue
             if k < 2 and gap > 0.07 * want / s:                        # furniture hid a wall: use the size
                 under = np.searchsorted(order[i], a) - np.searchsorted(order[i], a - gap)
                 over = np.searchsorted(order[i], b + gap) - np.searchsorted(order[i], b)
                 a, b = (a - gap, b) if under > over else (a, b + gap)
             chosen[i] = (a, b)
         il, iw, ih = perm
+        s = 1.0 if metres else s
 
     a, b = chosen[ih][:2]
     h = (along[:, ih] - a) / (b - a)
@@ -576,8 +617,10 @@ def write_scene(site: Union[str, Path], key: str, name: str, kind: str, full: Un
     scene = "scn_" + key
     root = Path(site) / "round2"
     final = root / scene
-    out = root / (scene + ".part")                                     # the finished folder appears in one go
-    shutil.rmtree(out, ignore_errors=True)
+    for old in root.glob("scn_*.part"):                                # left behind by a program that was killed
+        if time.time() - old.stat().st_mtime > 3600:
+            shutil.rmtree(old, ignore_errors=True)
+    out = root / f"{scene}.{secrets.token_hex(3)}.part"                # the finished folder appears in one go
     out.mkdir(parents=True)
     now = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
@@ -625,27 +668,49 @@ def write_scene(site: Union[str, Path], key: str, name: str, kind: str, full: Un
         start_pose=start or start_view(fmap.free, fmap.meta), eye_height_m=1.5, bounds=fmap.bounds), indent=2) + "\n",
         encoding="utf-8")
 
-    if final.exists():
-        old = root / (scene + ".old")
-        shutil.rmtree(old, ignore_errors=True)
-        final.rename(old)
-        out.rename(final)
-        shutil.rmtree(old, ignore_errors=True)
-    else:
-        out.rename(final)
-
     menu = root / "rooms.json"
-    rooms = json.loads(menu.read_text(encoding="utf-8")) if menu.exists() else dict(schema_version=1, rooms=[])
-    entry = dict(scene_id=scene, name=name, kind=kind)
-    places = [i for i, r in enumerate(rooms["rooms"]) if r["scene_id"] == scene]
-    if places:
-        rooms["rooms"][places[0]] = entry
-    else:
-        rooms["rooms"].append(entry)
-    tmp = menu.with_name("rooms.json.part")
-    tmp.write_text(json.dumps(rooms, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
-    tmp.replace(menu)
+    with only_one(root):
+        if final.exists():
+            old = out.with_suffix(".old")
+            move_over(final, old)
+            out.rename(final)
+            shutil.rmtree(old, ignore_errors=True)
+        else:
+            out.rename(final)
+        rooms = json.loads(menu.read_text(encoding="utf-8")) if menu.exists() else dict(schema_version=1, rooms=[])
+        entry = dict(scene_id=scene, name=name, kind=kind)
+        places = [i for i, r in enumerate(rooms["rooms"]) if r["scene_id"] == scene]
+        if places:
+            rooms["rooms"][places[0]] = entry
+        else:
+            rooms["rooms"].append(entry)
+        tmp = menu.with_name("rooms.json.part")
+        tmp.write_text(json.dumps(rooms, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+        move_over(tmp, menu)
     return final
+
+
+@contextmanager
+def only_one(root: Path, patience: float = 60.0) -> Iterator[None]:
+    """One program at a time changes the list of rooms; several rooms may be built at once."""
+    lock, end = root / ".lock", time.time() + patience
+    while True:
+        try:
+            os.close(os.open(lock, os.O_CREAT | os.O_EXCL | os.O_WRONLY))
+            break
+        except (FileExistsError, PermissionError):                     # the second one on Windows, while it is being deleted
+            if time.time() > end:
+                raise ScanError(f"Another program is still writing to {root}") from None
+            try:
+                if time.time() - lock.stat().st_mtime > 40:            # left behind by a program that was killed
+                    lock.unlink()
+            except OSError:
+                pass
+            time.sleep(0.05)
+    try:
+        yield
+    finally:
+        lock.unlink(missing_ok=True)
 
 
 def replace_splats(scene: Path, full: Splats, lite: Optional[Splats] = None) -> None:
@@ -669,7 +734,8 @@ def replace_splats(scene: Path, full: Splats, lite: Optional[Splats] = None) -> 
 
 
 def move_over(new: Path, old: Path, patience: float = 15.0) -> None:
-    """Puts a finished file in the place of another. On Windows this has to wait while somebody still reads the old one."""
+    """Puts a finished file in the place of another, or renames a folder. On Windows this has to wait while somebody still reads
+    the old one."""
     end = time.time() + patience
     while True:
         try:

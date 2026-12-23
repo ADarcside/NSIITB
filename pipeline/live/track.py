@@ -10,16 +10,14 @@ Runs on the processor only; no COLMAP.
 
 from __future__ import annotations
 
-import os
-from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Callable, List, NamedTuple, Sequence, Tuple
 
 import cv2
 import numpy as np
 
-from pipeline.live.align import adjust, compare, find_details, same_places
-from pipeline.live.session import Frame
+from pipeline.live.align import adjust, alike, all_details, compare_all, same_places
+from pipeline.live.session import Frame, read_picture
 
 Log = Callable[[str], None]
 AFTER = (1, 2, 3, 5, 8, 12)               # photos that follow are compared at these distances
@@ -37,48 +35,25 @@ class Track(NamedTuple):
     error: float                          # median error left, in pixels of the photo as it is
 
 
-def alike(found: Sequence[Tuple[np.ndarray, np.ndarray, float]], words: int = 64) -> np.ndarray:
-    """How much every photo looks like every other one (each detail is compared with typical details, the rest is summed up)."""
-    every = [d[1] for d in found]
-    pool = np.concatenate([d[:: max(1, len(d) // 120)] for d in every if len(d)])
-    cv2.setRNGSeed(1)
-    _, _, centre = cv2.kmeans(pool[:20000], words, None, (cv2.TERM_CRITERIA_MAX_ITER, 12, 0), 1, cv2.KMEANS_PP_CENTERS)
-    out = np.zeros((len(every), words * pool.shape[1]), np.float32)
-    for i, d in enumerate(every):
-        if len(d):
-            near = (d @ centre.T - 0.5 * (centre ** 2).sum(1)).argmax(1)
-            v = np.zeros((words, d.shape[1]), np.float32)
-            np.add.at(v, near, d - centre[near])
-            v /= np.linalg.norm(v, axis=1, keepdims=True) + 1e-6
-            out[i] = (v / (np.linalg.norm(v) + 1e-6)).ravel()
-    return out @ out.T
-
-
 def match(photos: Sequence[Path], shape: Tuple[int, int], focal: float, log: Log) -> Tuple[np.ndarray, np.ndarray, np.ndarray, list]:
     """Details that several photos share: positions (from the middle of the photo, in pixels), photo numbers, starts, pairs."""
     h, w = shape
     n = len(photos)
     frames = [Frame(i, 0.0, 0, None, None, None, p, None) for i, p in enumerate(photos)]
     k = np.array([focal, focal, w / 2, h / 2, w, h])
-    threads = cv2.getNumThreads()
-    with ThreadPoolExecutor(max(1, min(8, os.cpu_count() or 1))) as pool:
-        cv2.setNumThreads(1)
-        found = list(pool.map(find_details, frames))
-        cv2.setNumThreads(threads)
-        look = alike(found)
-        cv2.setNumThreads(1)
-        pairs = {(i, i + d) for d in AFTER for i in range(n - d)}
-        for i in range(n):
-            taken: List[int] = []
-            for j in np.argsort(-look[i]):
-                if len(taken) >= ALIKE or look[i, j] < 0.02:
-                    break
-                if abs(j - i) > AFTER[-1] and all(abs(j - t) > 3 for t in taken):
-                    taken.append(int(j))
-                    pairs.add((min(i, int(j)), max(i, int(j))))
-        todo = sorted(pairs)
-        hits = list(pool.map(lambda p: compare(found[p[0]], found[p[1]], k, k, 20), todo))
-        cv2.setNumThreads(threads)
+    found = all_details(frames)
+    look = alike(found)
+    pairs = {(i, i + d) for d in AFTER for i in range(n - d)}
+    for i in range(n):
+        taken: List[int] = []
+        for j in np.argsort(-look[i]):
+            if len(taken) >= ALIKE or look[i, j] < 0.02:
+                break
+            if abs(j - i) > AFTER[-1] and all(abs(j - t) > 3 for t in taken):
+                taken.append(int(j))
+                pairs.add((min(i, int(j)), max(i, int(j))))
+    todo = sorted(pairs)
+    hits = compare_all(found, todo, [k] * n, 20)
     got = [(p, m) for p, m in zip(todo, hits) if m is not None]
     log(f"{len(got)} of {len(todo)} photo pairs match")
     if not got:
@@ -162,15 +137,15 @@ class Map:
         self.on &= ok
         return float(np.median(e[e < 2 * PIXELS])) if (e < 2 * PIXELS).any() else 1e6
 
-    def place(self, i: int) -> bool:
+    def place(self, i: int, least: int = 18, share: float = 0.3) -> bool:
         """Finds where photo i was taken from the details already on the map."""
         rows = np.nonzero((self.cam == i) & self.on[self.point])[0]
-        if len(rows) < 20:
+        if len(rows) < least:
             return False
         q = self.straight(rows)
         ok, turn, move, good = cv2.solvePnPRansac(self.x[self.point[rows]], q, np.eye(3), None, iterationsCount=400,
                                                   reprojectionError=2 * PIXELS * self.unit / self.focal, flags=cv2.SOLVEPNP_EPNP)
-        if not ok or good is None or len(good) < max(18, 0.3 * len(rows)):
+        if not ok or good is None or len(good) < max(least, share * len(rows)):
             return False
         good = good.ravel()
         turn, move = cv2.solvePnPRefineLM(self.x[self.point[rows[good]]], q[good], np.eye(3), None, turn, move)
@@ -215,16 +190,27 @@ def begin(m: Map, rows: list, free: np.ndarray, tries: int = 60) -> bool:
 
 def grow(m: Map, log: Log) -> float:
     """Places all photos that can be placed. Returns the error left."""
-    error, tried = m.solve((8, 8, 4, 4), (0.02, 0.005)), {}
+    error, tried, thin = m.solve((8, 8, 4, 4), (0.02, 0.005)), {}, set()
     while True:
         seen = np.bincount(m.cam[m.on[m.point]], minlength=len(m.placed)) * ~m.placed
         for i, at in tried.items():
             if seen[i] < 1.3 * at:
                 seen[i] = 0                                            # did not work with about the same details
-        best = seen.max()
-        if best < 20:
-            return error
-        n = int(m.placed.sum())
+        best, n = seen.max(), int(m.placed.sum())
+        if best < 20:                                                  # only thin links are left: one photo at a time, and strictly
+            m.add_points(0.8)
+            seen = np.bincount(m.cam[m.on[m.point]], minlength=len(m.placed)) * ~m.placed
+            seen[list(thin)] = 0
+            i = int(np.argmax(seen))
+            if n < 12 or seen[i] < 12:
+                return error
+            thin.add(i)
+            if m.place(i, 11, 0.6):
+                m.add_points()
+                error = m.solve((3, 3, 2, 2), (0.3, 0.06))
+                m.placed[i] = (m.on[m.point] & m.fine & (m.cam == i)).sum() >= 10
+                tried.clear()
+            continue
         turn = [int(i) for i in np.argsort(-seen)[: max(1, n // 4)] if seen[i] >= max(20, 0.6 * best)]
         new = 0
         for i in turn:
@@ -240,10 +226,36 @@ def grow(m: Map, log: Log) -> float:
         m.add_points()
 
 
+def join(a: Map, b: Map) -> bool:
+    """Takes the photos of map b over into map a, by the photos that both have placed."""
+    both, new = np.nonzero(a.placed & b.placed)[0], b.placed & ~a.placed
+    if len(both) < 3 or not new.any():
+        return False
+    turn = np.einsum("nji,njk->ik", a.r[both], b.r[both])              # b's world to a's world
+    u, _, v = np.linalg.svd(turn)
+    turn = u @ np.diag([1, 1, np.linalg.det(u @ v)]) @ v
+    pa, pb = a.c[both], b.c[both] @ turn.T
+    da, db = (np.linalg.norm(p[:, None] - p[None], axis=2)[np.triu_indices(len(p), 1)] for p in (pa, pb))
+    far = db > 0.3 * db.max()
+    size = float(np.median(da[far] / db[far]))
+    move = np.median(pa - size * pb, axis=0)
+    off = np.linalg.norm(size * pb + move - pa, axis=1)
+    if np.median(off) > 0.15 * da.max() + 1e-9:
+        return False
+    a.r[new], a.c[new] = b.r[new] @ turn.T, size * b.c[new] @ turn.T + move
+    a.placed |= new
+    rows = np.nonzero(new[a.cam])[0]
+    a.fine[rows] = True
+    a.on[np.unique(a.point[rows])] = False                             # details are placed again with all photos
+    a.add_points()
+    a.solve((12, 8, 6, 4, 4), (0.05, 0.01))
+    a.add_points()
+    return True
+
+
 def follow(photos: Sequence[Path], focal: float = 0.0, log: Log = lambda text: None) -> Track:
     """Positions of the camera for photos in the order they were taken, all of one size and one lens."""
-    first = cv2.imread(str(photos[0]), cv2.IMREAD_GRAYSCALE)
-    h, w = first.shape
+    h, w = read_picture(photos[0], cv2.IMREAD_GRAYSCALE).shape
     unit = max(h, w) / 720                                             # errors are counted at this size
     guess = focal or 0.8 * max(h, w)
     n = len(photos)
@@ -251,21 +263,27 @@ def follow(photos: Sequence[Path], focal: float = 0.0, log: Log = lambda text: N
     none = Track(np.zeros(n, bool), np.tile(np.eye(3), (n, 1, 1)), np.zeros((n, 3)), guess, 0.0, np.zeros((0, 3)), 1e6)
     if len(cam) < 200:
         return none
-    best, left = none, np.ones(n, bool)
-    for _ in range(4):                                                 # a break in the film: the longest piece counts
-        m = Map(uv, cam, start, n, best.focal, unit)
-        m.bend = best.bend
+    pieces: List[Map] = []
+    left = np.ones(n, bool)
+    while left.sum() >= 8 and len(pieces) < 6:                         # weak links in the film give several pieces
+        m = Map(uv, cam, start, n, pieces[0].focal if pieces else guess, unit)
+        m.bend = pieces[0].bend if pieces else 0.0
         if not begin(m, rows, left):
             break
         grow(m, log)
-        for soft in ((6, 4, 4, 3, 3), (3, 2, 2, 2, 2), (2, 2, 2, 2)):
-            error = m.solve(soft, (0.5, 0.1))
-            m.add_points()
-        if m.placed.sum() > best.placed.sum():
-            best = Track(m.placed.copy(), m.r, m.c, m.focal, m.bend, m.x[m.on], error * unit)
         left &= ~m.placed
-        if left.sum() <= max(best.placed.sum(), 12):
-            break
+        pieces.append(m)
+    if not pieces:
+        return none
+    pieces.sort(key=lambda q: -q.placed.sum())
+    m, rest = pieces[0], pieces[1:]
+    log("pieces of the film: " + ", ".join(str(int(q.placed.sum())) for q in pieces))
+    while any(join(m, q) for q in rest):
+        grow(m, log)
+    for soft in ((6, 4, 4, 3, 3), (3, 2, 2, 2, 2), (2, 2, 2, 2)):
+        error = m.solve(soft, (0.5, 0.1))
+        m.add_points()
+    best = Track(m.placed.copy(), m.r, m.c, m.focal, m.bend, m.x[m.on], error * unit)
     log(f"{best.placed.sum()} of {n} photos placed with {len(best.points):,} details, {best.error:.1f} pixels left, "
         f"focal length {best.focal / max(h, w):.3f} of the long side, bend {best.bend:+.3f}")
     return best
