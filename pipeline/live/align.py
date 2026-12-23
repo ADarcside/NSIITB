@@ -34,6 +34,7 @@ class Aligned(NamedTuple):
     details: int                          # details used
     ok: bool
     zoom: float = 1.0                     # factor for the focal length of the photos
+    bend: float = 0.0                     # how much the lens bends straight lines (see session.unbend)
 
 
 # ---------- finding the same details ----------
@@ -138,6 +139,25 @@ def compare(a: Tuple[np.ndarray, np.ndarray, float], b: Tuple[np.ndarray, np.nda
     return np.stack([i[ok], j[ok]], 1)
 
 
+def same_places(found: Sequence[Tuple[np.ndarray, np.ndarray, float]], got: Sequence[Tuple[Tuple[int, int], np.ndarray]]
+                ) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Joins the matches of all pairs: positions in the photos, their photo numbers, and where each place starts in those lists."""
+    first = np.r_[0, np.cumsum([len(d[0]) for d in found])]
+    a = np.concatenate([first[p[0]] + h[:, 0] for p, h in got])
+    b = np.concatenate([first[p[1]] + h[:, 1] for p, h in got])
+    group = _groups(a.astype(np.int64), b.astype(np.int64), int(first[-1]))
+    used = np.unique(np.r_[a, b])
+    cam = np.searchsorted(first, used, "right") - 1
+    order = np.lexsort((cam, group[used]))
+    used, cam, g = used[order], cam[order], group[used][order]
+    twice = np.zeros(len(g), bool)                                     # two details of one photo in one group: a mix-up
+    twice[1:] = (g[1:] == g[:-1]) & (cam[1:] == cam[:-1])
+    _, name, count = np.unique(g, return_inverse=True, return_counts=True)
+    keep = (np.bincount(name, twice) == 0)[name] & (count[name] >= 2)
+    used, cam, g = used[keep], cam[keep], g[keep]
+    return np.concatenate([d[0] for d in found])[used], cam, np.r_[np.nonzero(np.r_[True, np.diff(g) != 0])[0], len(g)]
+
+
 @nb.njit(cache=True)
 def _groups(a, b, n):
     """Union of all matches: a group number for every detail."""
@@ -171,14 +191,14 @@ def _turn(w):
 
 
 @nb.njit(cache=True, fastmath=True)
-def _build(r, c, x, start, cam, uv, z, f, soft, depth_sd, s, g, hinv, bp, w_all):
+def _build(r, c, x, start, cam, uv, z, f, bend, soft, depth_sd, s, g, hinv, bp, w_all):
     """Normal equations with the points taken out (Schur complement). Camera frame: x right, y down, z forward.
-    r (n,3,3) world to camera, c (n,3) camera centres, x (m,3) points; the last unknown is a common factor on all focal lengths
-    (its logarithm). Returns the robust cost."""
+    r (n,3,3) world to camera, c (n,3) camera centres, x (m,3) points. The last two unknowns belong to the lens and are shared by
+    all photos: the logarithm of a factor on the focal lengths, and the bend (see unbend). Returns the robust cost."""
     cost, jc, jp, e = 0.0, np.zeros((3, 6)), np.zeros((3, 3)), np.zeros(3)
-    lens, jf = len(s) - 1, np.zeros(2)
+    lens, jf = len(s) - 2, np.zeros((2, 2))
     for p in range(len(x)):
-        h, b, hf = np.zeros((3, 3)), np.zeros(3), np.zeros(3)
+        h, b, hf = np.zeros((3, 3)), np.zeros(3), np.zeros((3, 2))
         a0, a1 = start[p], start[p + 1]
         for o in range(a0, a1):
             i = cam[o]
@@ -190,7 +210,8 @@ def _build(r, c, x, start, cam, uv, z, f, soft, depth_sd, s, g, hinv, bp, w_all)
             if q2 < 0.1:
                 continue
             fz = f[i] / q2
-            e[0], e[1] = q0 * fz - uv[o, 0], q1 * fz - uv[o, 1]
+            out2 = (uv[o, 0] ** 2 + uv[o, 1] ** 2) / (f[i] * f[i])
+            e[0], e[1] = q0 * fz - uv[o, 0] * (1 + bend * out2), q1 * fz - uv[o, 1] * (1 + bend * out2)
             far2 = (e[0] ** 2 + e[1] ** 2) / (soft * soft)
             wt = 1.0 / (1.0 + far2)                                    # Cauchy: wrong matches lose their say
             cost += soft * soft * np.log(1 + far2)
@@ -220,15 +241,18 @@ def _build(r, c, x, start, cam, uv, z, f, soft, depth_sd, s, g, hinv, bp, w_all)
                     jc[2, 3 + k] = -jp[2, k]
                 m = 3
             w_all[o] = wt
-            jf[0], jf[1] = q0 * fz, q1 * fz
-            s[lens, lens] += wt * (jf[0] ** 2 + jf[1] ** 2)
-            g[lens] += wt * (jf[0] * e[0] + jf[1] * e[1])
-            for u in range(3):
-                hf[u] += wt * (jf[0] * jp[0, u] + jf[1] * jp[1, u])
-            for u in range(6):
-                t = wt * (jf[0] * jc[0, u] + jf[1] * jc[1, u])
-                s[6 * i + u, lens] += t
-                s[lens, 6 * i + u] += t
+            jf[0, 0], jf[1, 0] = q0 * fz, q1 * fz
+            jf[0, 1], jf[1, 1] = -uv[o, 0] * out2, -uv[o, 1] * out2
+            for a in range(2):
+                g[lens + a] += wt * (jf[0, a] * e[0] + jf[1, a] * e[1])
+                for v in range(2):
+                    s[lens + a, lens + v] += wt * (jf[0, a] * jf[0, v] + jf[1, a] * jf[1, v])
+                for u in range(3):
+                    hf[u, a] += wt * (jf[0, a] * jp[0, u] + jf[1, a] * jp[1, u])
+                for u in range(6):
+                    t = wt * (jf[0, a] * jc[0, u] + jf[1, a] * jc[1, u])
+                    s[6 * i + u, lens + a] += t
+                    s[lens + a, 6 * i + u] += t
             for u in range(3):
                 for v in range(3):
                     t = 0.0
@@ -259,8 +283,11 @@ def _build(r, c, x, start, cam, uv, z, f, soft, depth_sd, s, g, hinv, bp, w_all)
         hi = np.linalg.inv(h)
         bp[p, :3] = hi @ b
         hfi = hi @ hf
-        s[lens, lens] -= (hf * hfi).sum()
-        g[lens] -= (hfi * b).sum()
+        for a in range(2):
+            for k in range(3):
+                g[lens + a] -= hfi[k, a] * b[k]
+                for v in range(2):
+                    s[lens + a, lens + v] -= hf[k, a] * hfi[k, v]
         for o in range(a0, a1):
             if w_all[o] == 0:
                 continue
@@ -271,12 +298,13 @@ def _build(r, c, x, start, cam, uv, z, f, soft, depth_sd, s, g, hinv, bp, w_all)
                 for k in range(3):
                     t += wh[u, k] * b[k]
                 g[6 * i + u] -= t
-            for u in range(6):
-                t = 0.0
-                for k in range(3):
-                    t += hinv[o, u, k] * hfi[k]
-                s[6 * i + u, lens] -= t
-                s[lens, 6 * i + u] -= t
+            for a in range(2):
+                for u in range(6):
+                    t = 0.0
+                    for k in range(3):
+                        t += hinv[o, u, k] * hfi[k, a]
+                    s[6 * i + u, lens + a] -= t
+                    s[lens + a, 6 * i + u] -= t
             for q in range(a0, a1):
                 if w_all[q] == 0:
                     continue
@@ -288,7 +316,8 @@ def _build(r, c, x, start, cam, uv, z, f, soft, depth_sd, s, g, hinv, bp, w_all)
         for u in range(3):
             for v in range(3):
                 bp[p, 3 + 3 * u + v] = hi[u, v]
-            bp[p, 12 + u] = hfi[u]
+            for a in range(2):
+                bp[p, 12 + 2 * u + a] = hfi[u, a]
     return cost
 
 
@@ -303,7 +332,7 @@ def _points(start, cam, hcp, bp, w_all, step, x):
                     for u in range(6):
                         t[v] += hcp[o, u, v] * step[6 * cam[o] + u]
         for u in range(3):
-            d = -bp[p, u] - bp[p, 12 + u] * step[len(step) - 1]
+            d = -bp[p, u] - bp[p, 12 + 2 * u] * step[len(step) - 2] - bp[p, 13 + 2 * u] * step[len(step) - 1]
             for v in range(3):
                 d -= bp[p, 3 + 3 * u + v] * t[v]
             x[p, u] += min(0.5, max(-0.5, d))
@@ -317,10 +346,12 @@ def _log(r: np.ndarray) -> np.ndarray:
 
 def adjust(r: np.ndarray, c: np.ndarray, x: np.ndarray, start: np.ndarray, cam: np.ndarray, uv: np.ndarray, z: np.ndarray,
            f: np.ndarray, steps: np.ndarray, down: Optional[np.ndarray], rounds: Sequence[float] = (24, 24, 12, 12, 6, 6, 3, 3, 2, 2, 2, 2), loose: float = 4.0,
-           lens_sd: float = 0.004) -> Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, float]:
+           zoom: float = 1.0, bend: float = 0.0, lens_sd: Tuple[float, float] = (0.004, 0.01), damp: float = 1e-6,
+           anchor: bool = True) -> Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, float, float]:
     """Bundle adjustment. steps: rows (i, j) of photos that follow each other in the same part; down (n, 3): gravity as each
-    camera measured it, or None; lens_sd: how sure the focal length is. Returns turns, centres, points, the weight that every
-    observation kept, and the factor by which all focal lengths had to change."""
+    camera measured it, or None; zoom, bend: first guess for the lens, lens_sd: how sure the lens is known (focal length, bend).
+    Returns turns, centres, points, the weight that every observation kept, the factor on all focal lengths, and the bend.
+    anchor: keep the first photo where it is; without it only damp holds the whole."""
     n = len(r)
     r, c, x = r.copy(), c.copy(), x.copy()
     i, j = steps[:, 0], steps[:, 1]
@@ -328,12 +359,13 @@ def adjust(r: np.ndarray, c: np.ndarray, x: np.ndarray, start: np.ndarray, cam: 
     rel_t = np.einsum("nij,nj->ni", r[i], c[j] - c[i])
     dist = np.linalg.norm(rel_t, axis=1)
     wt_t, wt_r = 1 / (0.006 + 0.012 * dist) ** 2, 1 / np.radians(0.25) ** 2
-    hcp, bp, w_all = np.zeros((len(cam), 6, 3)), np.zeros((len(x), 15)), np.zeros(len(cam))
-    eye, lens = np.eye(3), 0.0
+    hcp, bp, w_all = np.zeros((len(cam), 6, 3)), np.zeros((len(x), 18)), np.zeros(len(cam))
+    eye, lens = np.eye(3), np.array([np.log(zoom), bend])
+    sure = 1 / np.array(lens_sd) ** 2
     for soft in rounds:
-        s, g = np.zeros((6 * n + 1, 6 * n + 1)), np.zeros(6 * n + 1)
+        s, g = np.zeros((6 * n + 2, 6 * n + 2)), np.zeros(6 * n + 2)
         # the phone's depth helps to begin with, but at edges it is too short: the steps between photos set the scale in the end
-        _build(r, c, x, start, cam, uv, z, f * np.exp(lens), float(soft), 0.06 if soft > 6 else loose, s, g, hcp, bp, w_all)
+        _build(r, c, x, start, cam, uv, z, f * np.exp(lens[0]), float(lens[1]), float(soft), 0.06 if soft > 6 else loose, s, g, hcp, bp, w_all)
         # steps between photos: turn error seen from camera j, move error seen from camera i
         now_r = np.einsum("nij,nkj->nik", r[j], r[i])
         er = _log(np.einsum("nij,nkj->nik", now_r, rel_r))
@@ -360,18 +392,19 @@ def adjust(r: np.ndarray, c: np.ndarray, x: np.ndarray, start: np.ndarray, cam: 
             k = np.array([[0, -d[q, 2], d[q, 1]], [d[q, 2], 0, -d[q, 0]], [-d[q, 1], d[q, 0], 0]])
             s[6 * q:6 * q + 3, 6 * q:6 * q + 3] += wg * k.T @ k
             g[6 * q:6 * q + 3] += wg * -k.T @ (d[q] - down[q])
-        s[:6, :6] += np.eye(6) * 1e8                                   # the first photo stays where it is
-        s[-1, -1] += 1 / lens_sd ** 2
-        g[-1] += lens / lens_sd ** 2
-        s[np.arange(6 * n), np.arange(6 * n)] *= 1 + 1e-6
+        if anchor:
+            s[:6, :6] += np.eye(6) * 1e8
+        s[[-2, -1], [-2, -1]] += sure
+        g[-2:] += lens * sure
+        s[np.arange(6 * n), np.arange(6 * n)] *= 1 + damp
         step = -np.linalg.solve(s, g)
         step = np.clip(step, -0.35, 0.35)
         _points(start, cam, hcp, bp, w_all, step, x)
         for q in range(n):
             r[q] = _turn(step[6 * q:6 * q + 3]) @ r[q]
-        c += step[:-1].reshape(n, 6)[:, 3:]
-        lens += step[-1]
-    return r, c, x, w_all, float(np.exp(lens))
+        c += step[:-2].reshape(n, 6)[:, 3:]
+        lens += step[-2:]
+    return r, c, x, w_all, float(np.exp(lens[0])), float(lens[1])
 
 
 # ---------- correcting depth ----------
@@ -448,31 +481,15 @@ def align_by_photos(frames: Sequence[Frame], log: Log = lambda text: None) -> Al
             hits = list(pool.map(lambda p: compare(found[p[0]], found[p[1]], fs[p[0]].k, fs[p[1]].k), pairs))
     finally:
         cv2.setNumThreads(threads)
-    first = np.r_[0, np.cumsum([len(d[0]) for d in found])]
     got = [(p, h) for p, h in zip(pairs, hits) if h is not None]
     log(f"{len(got)} of {len(pairs)} photo pairs match")
     if len(got) < len(photo) // 2:
         return same
-    a = np.concatenate([first[p[0]] + h[:, 0] for p, h in got])
-    b = np.concatenate([first[p[1]] + h[:, 1] for p, h in got])
-    group = _groups(a.astype(np.int64), b.astype(np.int64), int(first[-1]))
-    used = np.unique(np.r_[a, b])
-    cam = np.searchsorted(first, used, "right") - 1
-    order = np.lexsort((cam, group[used]))
-    used, cam, g = used[order], cam[order], group[used][order]
-    twice = np.zeros(len(g), bool)                                     # two details of one photo in one group: a mix-up
-    twice[1:] = (g[1:] == g[:-1]) & (cam[1:] == cam[:-1])
-    bad = np.unique(g[twice])
-    count = np.bincount(np.searchsorted(np.unique(g), g))
-    size = count[np.searchsorted(np.unique(g), g)]
-    keep = ~np.isin(g, bad) & (size >= 2)
-    used, cam, g = used[keep], cam[keep], g[keep]
-    if len(used) < 200:
+    where, cam, start = same_places(found, got)
+    if len(cam) < 200:
         return same
-    start = np.r_[np.nonzero(np.r_[True, np.diff(g) != 0])[0], len(g)]
 
     k = np.array([f.k for f in fs])
-    where = np.concatenate([d[0] for d in found])[used]
     f = 0.5 * (k[:, 0] + k[:, 1])
     uv = (where - k[cam, 2:4]) / k[cam, :2] * f[cam, None]             # square pixels, centre at 0
     z, even = np.zeros(len(used)), np.zeros(len(used), bool)
@@ -503,11 +520,12 @@ def align_by_photos(frames: Sequence[Frame], log: Log = lambda text: None) -> Al
     q = np.nonzero(part[1:] == part[:-1])[0]
     steps = np.stack([q, q + 1], 1)
     down = np.einsum("nij,j->ni", r, np.array([0.0, -1, 0]))
-    r2, c2, x2, _, zoom = adjust(r, c, x, start, cam.astype(np.int64), uv.astype(np.float64), z, f, steps, down)
+    r2, c2, x2, _, zoom, bend = adjust(r, c, x, start, cam.astype(np.int64), uv.astype(np.float64), z, f, steps, down)
 
     p = np.repeat(np.arange(len(x2)), np.diff(start))
     v = np.einsum("nij,nj->ni", r2[cam], x2[p] - c2[cam])
     f = f * zoom
+    uv = uv * (1 + bend * (uv ** 2).sum(1) / f[cam] ** 2)[:, None]
     e = np.linalg.norm(v[:, :2] / v[:, 2:] * f[cam, None] - uv, axis=1)
     good = (e < 3) & (v[:, 2] > 0.1)
     fixed = np.tile(np.eye(4), (len(fs), 1, 1))
@@ -528,8 +546,8 @@ def align_by_photos(frames: Sequence[Frame], log: Log = lambda text: None) -> Al
 
     moved = float(np.median(np.linalg.norm(c2 - c, axis=1)))
     log(f"{len(x2):,} details in {len(fs)} photos: positions moved by {100 * moved:.1f} cm, {np.median(e[good]):.1f} pixels left, "
-        f"depth was off by {100 * (1 / base - 1):+.1f} percent, focal length by {100 * (zoom - 1):+.2f}")
-    return Aligned(*spread(frames, photo, all_poses, fixed, stretch), moved, float(np.median(e[good])), len(x2), True, zoom)
+        f"depth was off by {100 * (1 / base - 1):+.1f} percent, focal length by {100 * (zoom - 1):+.2f}, bend {bend:+.4f}")
+    return Aligned(*spread(frames, photo, all_poses, fixed, stretch), moved, float(np.median(e[good])), len(x2), True, zoom, bend)
 
 
 def spread(frames: Sequence[Frame], photo: Sequence[int], old: np.ndarray, new: np.ndarray, stretch: np.ndarray

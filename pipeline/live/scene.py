@@ -384,7 +384,10 @@ def build(session: Session, site: Union[str, Path], name: Optional[str] = None, 
         placed = session.placed()
         fixed = align(placed, say)
         if fixed.ok:
-            session.frames = [f._replace(pose=p, stretch=c) for f, p, c in zip(placed, fixed.poses, fixed.stretch)]
+            zoom = np.array([fixed.zoom, fixed.zoom, 1, 1, 1, 1])
+            session.frames = [f._replace(pose=p, stretch=c, bend=fixed.bend, k=None if f.k is None else f.k * zoom,
+                                         kd=None if f.kd is None else f.kd * zoom)
+                              for f, p, c in zip(placed, fixed.poses, fixed.stretch)]
 
     # surface
     m = fuse(session, 0.05)

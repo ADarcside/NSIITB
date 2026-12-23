@@ -24,8 +24,9 @@ import secrets
 import threading
 import zipfile
 from datetime import datetime, timezone
+from functools import lru_cache
 from pathlib import Path
-from typing import Any, Dict, Iterator, List, NamedTuple, Optional, Sequence, Union
+from typing import Any, Dict, Iterator, List, NamedTuple, Optional, Sequence, Tuple, Union
 
 import cv2
 import numpy as np
@@ -48,6 +49,7 @@ class Frame(NamedTuple):
     image: Optional[Path]
     depth: Optional[Path]
     stretch: Optional[np.ndarray] = None  # smooth correction of the depth picture, see pipeline/live/align.py
+    bend: float = 0.0                     # how much the lens bends straight lines, see unbend
 
     def read_depth(self) -> Optional[np.ndarray]:
         """Metres, 0 = unknown."""
@@ -60,7 +62,29 @@ class Frame(NamedTuple):
     def read_image(self) -> Optional[np.ndarray]:
         """Colours in the order red, green, blue."""
         b = cv2.imread(str(self.image), cv2.IMREAD_COLOR) if self.image else None
-        return None if b is None else cv2.cvtColor(b, cv2.COLOR_BGR2RGB)
+        if b is None:
+            return None
+        b = cv2.cvtColor(b, cv2.COLOR_BGR2RGB)
+        return b if abs(self.bend) < 0.0015 or self.k is None else unbend(b, self.k, self.bend)
+
+
+@lru_cache(maxsize=4)
+def _lens_maps(w: int, h: int, fx: float, fy: float, cx: float, cy: float, bend: float) -> Tuple[np.ndarray, np.ndarray]:
+    y, x = np.mgrid[0:h, 0:w].astype(np.float32)
+    x, y = (x + 0.5 - cx) / fx, (y + 0.5 - cy) / fy
+    want = np.sqrt(x * x + y * y)
+    r = want.copy()
+    for _ in range(6):                                                 # r (1 + bend r r) = want
+        r -= (r * (1 + bend * r * r) - want) / (1 + 3 * bend * r * r)
+    share = np.where(want > 1e-6, r / np.maximum(want, 1e-6), 1)
+    return cv2.convertMaps((x * share * fx + cx - 0.5).astype(np.float32), (y * share * fy + cy - 0.5).astype(np.float32), cv2.CV_16SC2)
+
+
+def unbend(img: np.ndarray, k: Sequence[float], bend: float) -> np.ndarray:
+    """The photo as a lens without distortion shows it. A detail at distance r from the middle (in focal lengths) belongs at
+    r (1 + bend r r)."""
+    a, b = _lens_maps(img.shape[1], img.shape[0], *(round(float(v), 3) for v in k[:4]), round(float(bend), 5))
+    return cv2.remap(img, a, b, cv2.INTER_CUBIC, borderMode=cv2.BORDER_REPLICATE)
 
 
 def depth_factor(row: np.ndarray, h: int, w: int) -> np.ndarray:
