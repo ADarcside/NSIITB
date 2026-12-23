@@ -11,11 +11,11 @@ Runs on the processor only; no COLMAP.
 from __future__ import annotations
 
 from pathlib import Path
-from typing import Callable, List, NamedTuple, Sequence, Tuple
+from typing import Callable, Dict, List, NamedTuple, Sequence, Tuple
 
 import cv2
 import numpy as np
-from scipy.sparse import csr_matrix, triu
+from scipy.sparse import csr_matrix
 
 from pipeline.live.align import adjust, alike, all_details, compare_all, same_places
 from pipeline.live.session import Frame, read_picture
@@ -34,7 +34,7 @@ class Track(NamedTuple):
     bend: float
     points: np.ndarray                    # (m, 3) details on the map
     error: float                          # median error left, in pixels of the photo as it is
-    partners: List[Tuple[int, int, int, float]]       # photos that share details: i, j, how many, angle between their views of them
+    partners: Dict[int, List[int]]        # for every photo the others to compare it with
 
 
 def match(photos: Sequence[Path], shape: Tuple[int, int], focal: float, log: Log) -> Tuple[np.ndarray, np.ndarray, np.ndarray, list]:
@@ -139,18 +139,36 @@ class Map:
         self.on &= ok
         return float(np.median(e[e < 2 * PIXELS])) if (e < 2 * PIXELS).any() else 1e6
 
-    def partners(self, least: int = 25) -> List[Tuple[int, int, int, float]]:
+    def partners(self, most: int = 12, least: int = 25) -> Dict[int, List[int]]:
+        """For every photo the others to compare it with, the most useful first: together they should show every detail from two
+        or three clearly different places."""
         rows = np.nonzero(self.placed[self.cam] & self.fine & self.on[self.point])[0]
         seen = csr_matrix((np.ones(len(rows), np.int32), (self.cam[rows], self.point[rows])), (len(self.placed), len(self.on)))
-        shared = triu(seen @ seen.T, 1).tocoo()
-        out = []
-        for i, j, n in zip(shared.row, shared.col, shared.data):
-            if n < least:
+        shared = (seen @ seen.T).tolil()
+        out: Dict[int, List[int]] = {}
+        for i in np.nonzero(self.placed)[0]:
+            p = seen.indices[seen.indptr[i]:seen.indptr[i + 1]]
+            others = [j for j, n in zip(shared.rows[i], shared.data[i]) if n >= least and j != i]
+            if not others or not len(p):
                 continue
-            p = np.intersect1d(seen.indices[seen.indptr[i]:seen.indptr[i + 1]], seen.indices[seen.indptr[j]:seen.indptr[j + 1]])[:200]
-            a, b = (self.x[p] - self.c[q] for q in (i, j))
-            cos = (a * b).sum(1) / (np.linalg.norm(a, axis=1) * np.linalg.norm(b, axis=1))
-            out.append((int(i), int(j), int(n), float(np.degrees(np.median(np.arccos(np.clip(cos, -1, 1)))))))
+            d = self.x[p] - self.c[i]
+            d /= np.linalg.norm(d, axis=1, keepdims=True)
+            good = np.zeros((len(others), len(p)))
+            for q, j in enumerate(others):
+                has = np.isin(p, seen.indices[seen.indptr[j]:seen.indptr[j + 1]])
+                e = self.x[p[has]] - self.c[j]
+                angle = np.degrees(np.arccos(np.clip((d[has] * e).sum(1) / np.linalg.norm(e, axis=1), -1, 1)))
+                good[q, has] = np.exp(-(np.log(np.maximum(angle, 0.1) / 9.0) / 0.7) ** 2 / 2)
+            have, chosen = np.zeros(len(p)), []
+            while len(chosen) < min(most, len(others)):
+                gain = (np.minimum(have + good, 2.5) - np.minimum(have, 2.5)).sum(1) + 0.03 * good.sum(1)
+                gain[chosen] = -1
+                q = int(np.argmax(gain))
+                if gain[q] < 1:
+                    break
+                chosen.append(q)
+                have += good[q]
+            out[int(i)] = [int(others[q]) for q in chosen]
         return out
 
     def place(self, i: int, least: int = 18, share: float = 0.3) -> bool:
@@ -276,7 +294,7 @@ def follow(photos: Sequence[Path], focal: float = 0.0, log: Log = lambda text: N
     guess = focal or 0.8 * max(h, w)
     n = len(photos)
     uv, cam, start, rows = match(photos, (h, w), guess, log)
-    none = Track(np.zeros(n, bool), np.tile(np.eye(3), (n, 1, 1)), np.zeros((n, 3)), guess, 0.0, np.zeros((0, 3)), 1e6, [])
+    none = Track(np.zeros(n, bool), np.tile(np.eye(3), (n, 1, 1)), np.zeros((n, 3)), guess, 0.0, np.zeros((0, 3)), 1e6, {})
     if len(cam) < 200:
         return none
     pieces: List[Map] = []

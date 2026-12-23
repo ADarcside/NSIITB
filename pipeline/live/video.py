@@ -31,6 +31,7 @@ FILMS = (".mp4", ".mov", ".m4v", ".mkv", ".avi", ".webm", ".3gp")
 SIZE = 1280                               # pictures are kept at this size (long side)
 MOST = 360                                # pictures, and depth pictures, at most
 MOST_DEPTH = 150
+SOURCES = 6                               # photos that each depth picture is made with
 HELD_AT = 1.45                            # usual height of a phone while filming, when nobody measured the room
 
 
@@ -151,29 +152,13 @@ def moved(track: Track, m: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
 
 # ---------- depth ----------
 
-def partners(track: Track, use: np.ndarray, sources: int = 5, checks: int = 10) -> Tuple[Dict[int, List[int]], Dict[int, List[int]]]:
-    """For every photo the ones to compare it with (same things, seen from a clearly different place), and more to check it with."""
-    near: Dict[int, List[Tuple[float, int]]] = {}
-    for i, j, n, angle in track.partners:
-        good = n * np.exp(-(np.log(max(angle, 0.1) / 9.0) / 0.7) ** 2 / 2)
-        near.setdefault(i, []).append((good, j))
-        near.setdefault(j, []).append((good, i))
-    allowed = set(use.tolist())
-    a, b = {}, {}
-    for i in use.tolist():
-        rows = [j for g, j in sorted(near.get(i, []), reverse=True) if g > 3]
-        a[i] = rows[:sources]
-        b[i] = [j for j in rows if j in allowed][:checks]
-    return a, b
-
-
 def measure(photos: Sequence[Path], track: Track, m: np.ndarray, room: Sequence[float], log: Log
             ) -> Tuple[Dict[int, np.ndarray], Dict[int, stereo.View]]:
     """Depth pictures in metres for up to MOST_DEPTH photos, checked against each other."""
     r, c = moved(track, m)
     placed = np.nonzero(track.placed)[0]
     use = placed[np.unique(np.linspace(0, len(placed) - 1, min(MOST_DEPTH, len(placed))).round().astype(int))]
-    compare, check = partners(track, use)
+    compare = {i: track.partners.get(i, [])[:SOURCES] for i in use.tolist()}
     use = np.array([i for i in use if len(compare[i]) >= 2], int)
 
     def look(i: int) -> stereo.View:
@@ -186,10 +171,18 @@ def measure(photos: Sequence[Path], track: Track, m: np.ndarray, room: Sequence[
         views = dict(zip(need, pool.map(look, need)))
         found = list(pool.map(lambda i: stereo.depth(views[i], [views[j] for j in compare[i]], room)[0], use.tolist()))
     at = {int(i): q for q, i in enumerate(use)}
-    kept = stereo.checked(found, [views[i] for i in use], [[at[j] for j in check[i] if j in at] for i in use])
-    share = float(np.mean([(z > 0).mean() for z in kept])) if kept else 0.0
+    near = {i: sorted((q for q in at if q != i), key=lambda q: _apart(r, c, i, q))[:10] for i in at}
+    rig = stereo.Together(found, [views[i] for i in use], [[at[j] for j in near[int(i)]] for i in use])
+    rig.check(room)
+    kept = rig.z
+    share = float((kept > 0).mean())
     log(f"depth for {len(use)} pictures, {100 * share:.0f} percent of it confirmed")
     return {int(i): z for i, z in zip(use, kept)}, views
+
+
+def _apart(r: np.ndarray, c: np.ndarray, i: int, j: int) -> float:
+    """How different two photos are: half a metre counts as much as 17 degrees."""
+    return float(np.linalg.norm(c[i] - c[j]) + 0.03 * np.degrees(np.arccos(np.clip(r[i, 2] @ r[j, 2], -1, 1))))
 
 
 def straighten(normal: np.ndarray) -> np.ndarray:
@@ -217,10 +210,15 @@ def convert(film: Union[str, Path], folder: Path, name: str, size: Optional[Sequ
     if not pics:
         raise CaptureError("There are no pictures in this film")
     ready(pics)
-    photos = [p.file for p in pics]
-    track = follow(photos, log=log)
+    out = to_capture(pics, follow([p.file for p in pics], log=log), folder, name, size, "film " + Path(film).name, log)
+    shutil.rmtree(work, ignore_errors=True)
+    return out
+
+
+def to_capture(pics: Sequence[Picture], track: Track, folder: Path, name: str, size: Optional[Sequence[float]], source: str, log: Log) -> Session:
     if track.placed.sum() < 12 or len(track.points) < 300:
         raise CaptureError("The film is too short, too dark or too shaken to measure the room")
+    photos = [p.file for p in pics]
     # first from the details, then again from the depth pictures
     up = np.eye(4)
     up[:3, :3] = upright(track)
@@ -245,7 +243,7 @@ def convert(film: Union[str, Path], folder: Path, name: str, size: Optional[Sequ
     log("scale changed by {:+.1f} percent, turned by {:.1f} degrees".format(
         100 * (grow - 1), np.degrees(np.arccos(np.clip(level[1, 1], -1, 1)))))
 
-    writer = Writer(folder, "video", name, size, "film " + Path(film).name, solved=True, bend=round(track.bend, 5),
+    writer = Writer(folder, "video", name, size, source, solved=True, bend=round(track.bend, 5),
                     film_seconds=round(pics[-1].t, 1), placed_share=round(float(track.placed.mean()), 3))
     h, w = read_picture(photos[0]).shape[:2]
     for i in np.nonzero(track.placed)[0].tolist():
@@ -254,7 +252,6 @@ def convert(film: Union[str, Path], folder: Path, name: str, size: Optional[Sequ
         writer.add(pics[i].t, _pose(r[i], c[i]), photos[i].read_bytes(), [track.focal, track.focal, w / 2, h / 2, w, h],
                    None if z is None else z * grow, None if z is None else [k[0, 0], k[1, 1], k[0, 2], k[1, 2], z.shape[1], z.shape[0]])
     writer.close()
-    shutil.rmtree(work, ignore_errors=True)
     return Session(folder)
 
 

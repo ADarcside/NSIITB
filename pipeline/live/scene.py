@@ -249,8 +249,8 @@ def views_in_room(session: Session, fit: sc.Fit, most: int = 400) -> Tuple[List[
 
 def colour_tiles(shape: Shape, frames: List[Frame], views: paint.Views, small: List[np.ndarray]
                  ) -> Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
-    """SUB x SUB colours for every tile, which tiles a photo shows at all, the brightness factor of every photo, and the numbers of
-    the best photos of every tile."""
+    """SUB x SUB colours for every tile, which tiles a photo shows at all, the brightness factor of every photo, and for which tiles
+    several photos from different sides show the same colour (then the surface is really where the tile is)."""
     shrink = max(1.0, float(views.k[:, 4:].max()) / 256)
     wide, tall = (int(np.ceil(v / shrink)) for v in views.k[:, 4:].max(0))
     half = 0.5 * float(np.median(np.linalg.norm(shape.ua, axis=1)))
@@ -269,6 +269,10 @@ def colour_tiles(shape: Shape, frames: List[Frame], views: paint.Views, small: L
             look[q, j] = cv2.remap(img, u.astype(np.float32), v.astype(np.float32), cv2.INTER_LINEAR,
                                    borderMode=cv2.BORDER_REPLICATE).reshape(-1, 3)
     gain = paint.even_out(best[rows], look, len(frames))
+    block, sizes = paint.stack(small)
+    usual, count, same, apart = paint.common(shape.xyz, shape.normal, views.w2c, views.k, front, shrink, block, sizes, gain, 30.0)
+    usual[(count < 4) | (same < 0.4 * count)] = -1                     # too few, or no common colour: no opinion
+    best, score = paint.choose(shape.xyz, shape.normal, *views, front, shrink, block, sizes, gain, usual, 45.0)
 
     colour, total = np.zeros((n, paint.SUB, paint.SUB, 3), np.float32), np.zeros(n, np.float32)
     weight = (score / np.maximum(score[:, :1], 1e-9)) ** 12            # almost only the best photo: blending blurs
@@ -279,7 +283,7 @@ def colour_tiles(shape: Shape, frames: List[Frame], views: paint.Views, small: L
                          weight[q, j].astype(np.float32), colour, total)
     seen = total > 0
     colour[seen] /= total[seen, None, None, None]
-    return colour, seen, gain, best
+    return colour, seen, gain, seen & (same >= 3) & (same >= 0.5 * count) & (apart > 4)
 
 
 def to_splats(shape: Shape, colour: np.ndarray, limit: float, spread: float = 0.62, thin: float = 0.003,
@@ -345,22 +349,15 @@ def unknown_floor(m: LiveMap, fit: sc.Fit, room: Sequence[float], least: float, 
     return np.stack([gx[blind], gz[blind]], 1)
 
 
-def agreeing(shape: Shape, frames: List[Frame], views: paint.Views, small: List[np.ndarray], gain: np.ndarray, best: np.ndarray
-             ) -> np.ndarray:
-    """For tiles that were not measured but show in photos: True if three photos from different spots show the same colour there.
-    Then the wall is really where it was drawn. If they differ, something else is there, and the tile stays NOT SEEN."""
-    n, three = len(shape.xyz), (best >= 0).all(1)
-    look, spot = np.zeros((n, paint.KEEP, 3)), np.zeros((n, paint.KEEP, 3))
-    for f, img in enumerate(small):
-        q, j = np.nonzero((best == f) & three[:, None])
-        if len(q):
-            p = np.c_[shape.xyz[q], np.ones(len(q))] @ views.w2c[f].T
-            u = (p[:, 0] / p[:, 2] * views.k[f, 0] + views.k[f, 2]) / views.k[f, 4] * img.shape[1] - 0.5
-            v = (p[:, 1] / p[:, 2] * views.k[f, 1] + views.k[f, 3]) / views.k[f, 5] * img.shape[0] - 0.5
-            look[q, j] = cv2.remap(img, u.astype(np.float32), v.astype(np.float32), cv2.INTER_LINEAR,
-                                   borderMode=cv2.BORDER_REPLICATE).reshape(-1, 3) * gain[f]
-            spot[q, j] = -views.w2c[f][:, :3].T @ views.w2c[f][:, 3]
-    return three & (np.ptp(look, axis=1).max(1) < 22) & (np.linalg.norm(np.ptp(spot, axis=1), axis=1) > 0.5)
+def tidy(xyz: np.ndarray, unseen: np.ndarray, seen: np.ndarray) -> np.ndarray:
+    """Single tiles that differ from most of their neighbours only make the wall look dirty."""
+    from scipy.spatial import cKDTree
+    if len(xyz) < 30:
+        return unseen
+    off, near = cKDTree(xyz).query(xyz, 25, distance_upper_bound=0.16, workers=-1)
+    there = np.isfinite(off)
+    share = (np.r_[unseen, False][np.where(there, near, len(xyz))] & there).sum(1) / there.sum(1)
+    return np.where(share > 0.5, True, unseen & ~seen)
 
 
 def splats_in_room(p: sc.Splats, stretch: np.ndarray) -> sc.Splats:
@@ -413,15 +410,19 @@ def build(session: Session, site: Union[str, Path], name: Optional[str] = None, 
     shape, on = fill_gaps(Shape(*(v[keep] for v in shape)), on[keep], room, voxel)
     extra = close_walls(shape, on, room, m, fit, least, room_state(m, fit, shape, room, least))
     blind = unknown_floor(m, fit, room, least)
+    if session.option != "drone" and len(blind):                       # where the person walked there is room to walk
+        from scipy.spatial import cKDTree
+        path = np.array([f.pose[:3, 3] for f in session.frames]) @ fit.matrix[:3, :3].T + fit.matrix[:3, 3]
+        blind = blind[cKDTree(path[:, [0, 2]]).query(blind)[0] > 0.3]
     say(f"surface ready: {len(shape.xyz):,} tiles, {len(extra.xyz):,} more to close walls")
 
     # colours
     whole = Shape(*(np.concatenate([a, b]) for a, b in zip(shape, extra)))
     made_up = np.arange(len(whole.xyz)) >= len(shape.xyz)
     frames, views, small = views_in_room(session, fit)
-    colour, seen, gain, best = colour_tiles(whole, frames, views, small)
-    unseen = made_up.copy()
-    unseen[made_up] = ~agreeing(Shape(*(v[made_up] for v in whole)), frames, views, small, gain, best[made_up])
+    colour, seen, gain, agreed = colour_tiles(whole, frames, views, small)
+    unseen = made_up & ~agreed                                         # nobody measured these, but photos show the rest of them
+    unseen[made_up] = tidy(whole.xyz[made_up], unseen[made_up], seen[made_up])
     colour[unseen] = mark(Shape(*(v[unseen] for v in whole)))
     in_view = known(m, fit, whole.xyz + 0.12 * whole.normal, least)[1] | known(m, fit, whole.xyz + 0.25 * whole.normal, least)[1]     # not behind something
     bare = ~seen & ~made_up                                            # measured, but no photo shows it: colour of the nearest
@@ -455,7 +456,7 @@ def build(session: Session, site: Union[str, Path], name: Optional[str] = None, 
                          sc.Fit(np.eye(4), 1.0, fit.found, fit.floor_rms, fit.wrong, fit.note), fmap, lite=lite,
                          pois=names.as_places(things, marks), size_error_pct=max(map(abs, off)))
     report = dict(name=name, option=session.option, size_m=[round(v, 3) for v in final], measured_m=[round(v, 3) for v in room], note=note,
-                  not_seen_m2=round(float((unseen & in_view).sum() * 0.05 ** 2), 1), walkable_m2=fmap.meta["grid_free_m2"], things=things,
+                  not_seen_m2=round(float((unseen & in_view).sum() * 0.05 ** 2), 1), taken_as_flat_m2=round(float((made_up & agreed).sum() * 0.05 ** 2), 1), walkable_m2=fmap.meta["grid_free_m2"], things=things,
                   capture_to_room=np.round(to_room, 7).tolist(), first_after_s=round(time.time() - t0, 1))
     save = lambda: (out / "build.json").write_text(json.dumps(report, indent=1, ensure_ascii=False), encoding="utf-8")
     save()

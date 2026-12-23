@@ -9,18 +9,16 @@ Runs on the processor only, no trained model.
 
 from __future__ import annotations
 
-from typing import Callable, List, NamedTuple, Optional, Sequence, Tuple
+from typing import List, NamedTuple, Sequence, Tuple
 
 import cv2
 import numba as nb
 import numpy as np
 
 LONG = 320                                # photos are compared at this size (long side)
-STEP = 0.03                               # planes are this far apart (m)
 NEAR, FAR = 0.35, 6.5
 WINDOW = (7, 7)
 NONE = 255                                # cost of a plane that is behind the camera or too far
-Log = Callable[[str], None]
 
 
 class View(NamedTuple):
@@ -47,7 +45,7 @@ def _local(g: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
     return m, cv2.sqrt(cv2.max(cv2.blur(g * g, WINDOW) - m * m, 0.0))
 
 
-@nb.njit(cache=True, fastmath=True)
+@nb.njit(cache=True, fastmath=True, nogil=True)
 def _together(prod, gm, gs, mean, spread, weight, z0, z1, ray, dist, keep, out):
     """Similarity in all photos to one cost: the better half of them counts, so a photo that sees something else there does no harm."""
     n, h, w = prod.shape
@@ -106,7 +104,7 @@ def costs(ref: View, others: Sequence[View], axis: int, places: np.ndarray, plai
     return np.ascontiguousarray(out.transpose(1, 2, 0))
 
 
-@nb.njit(cache=True, fastmath=True)
+@nb.njit(cache=True, fastmath=True, nogil=True)
 def _smooth(cost, edge, small, big):
     """Neighbouring pixels should lie on the same plane, unless the photo has an edge there (semi-global matching, 4 directions)."""
     h, w, n = cost.shape
@@ -144,7 +142,7 @@ def _smooth(cost, edge, small, big):
     return total
 
 
-@nb.njit(cache=True, fastmath=True)
+@nb.njit(cache=True, fastmath=True, nogil=True)
 def _pick(total, cost, best, sure, place):
     """The plane with the lowest cost, between the steps too."""
     h, w, n = total.shape
@@ -163,6 +161,18 @@ def _pick(total, cost, best, sure, place):
                     place[y, x] = k + 0.5 * (a - c) / (a + c - 2 * b)
 
 
+def spaced(low: float, high: float, at: float) -> np.ndarray:
+    """Places of the planes between low and high: 2 cm apart near the camera (at), 8 cm where that is less than a pixel."""
+    out = []
+    for way, end in ((-1, at - low), (1, high - at)):
+        d, side = 0.12, []
+        while d < end:
+            side.append(at + way * d)
+            d += min(0.08, max(0.02, 0.02 * d * d))
+        out += side[::-1] if way < 0 else side
+    return np.array(out)
+
+
 def depth(ref: View, others: Sequence[View], room: Sequence[float], small: float = 6, big: float = 70) -> Tuple[np.ndarray, np.ndarray]:
     """Depth along the camera axis (0 unknown) and the cost of the match (0 good, 128 says nothing). room: length, width, height."""
     h, w = ref.grey.shape
@@ -171,8 +181,7 @@ def depth(ref: View, others: Sequence[View], room: Sequence[float], small: float
     edge = cv2.magnitude(cv2.Sobel(ref.grey, cv2.CV_32F, 1, 0, scale=0.25), cv2.Sobel(ref.grey, cv2.CV_32F, 0, 1, scale=0.25))
     best, sure, z = np.full((h, w), 1 << 29, np.int64), np.full((h, w), 255, np.uint8), np.zeros((h, w))
     for axis, (a, b) in enumerate(((-room[0] / 2, room[0] / 2), (0.0, room[2]), (-room[1] / 2, room[1] / 2))):
-        places = np.arange(a - 0.3, b + 0.3 + STEP, STEP)
-        places = places[np.abs(places - ref.c[axis]) > 0.05]
+        places = spaced(a - 0.3, b + 0.3, float(ref.c[axis]))
         cost = costs(ref, others, axis, places)
         place = np.full((h, w), -1.0)
         _pick(_smooth(cost, edge, small, big), cost, best, sure, place)
@@ -183,7 +192,7 @@ def depth(ref: View, others: Sequence[View], room: Sequence[float], small: float
     return z.astype(np.float32), sure
 
 
-@nb.njit(cache=True, fastmath=True)
+@nb.njit(cache=True, fastmath=True, nogil=True)
 def _vote(z, r, c, k, zs, rs, cs, ks, yes, no):
     """How many other depth pictures see each point where this one puts it, and how many look right through it."""
     h, w = z.shape
@@ -213,14 +222,36 @@ def _vote(z, r, c, k, zs, rs, cs, ks, yes, no):
                     no[y, x] += 1
 
 
-def checked(depths: Sequence[np.ndarray], views: Sequence[View], partners: Sequence[Sequence[int]], need: int = 2) -> List[np.ndarray]:
-    """Keeps only what at least two other depth pictures confirm, and more of them confirm than look through it."""
-    zs, rs, cs, ks = np.stack(depths), np.array([v.r for v in views]), np.array([v.c for v in views]), np.array([v.k for v in views])
-    out = []
-    for i, z in enumerate(depths):
-        o = np.array([j for j in partners[i] if j != i], int)
-        yes, no = np.zeros(z.shape, np.int32), np.zeros(z.shape, np.int32)
+def far_side(v: View, room: Sequence[float]) -> np.ndarray:
+    """Depth at which the line of sight of every pixel leaves the room."""
+    h, w = v.grey.shape
+    y, x = np.mgrid[0:h, 0:w]
+    ray = np.stack([(x + 0.5 - v.k[0, 2]) / v.k[0, 0], (y + 0.5 - v.k[1, 2]) / v.k[1, 1], np.ones((h, w))], 2) @ v.r
+    low, high = np.array([-room[0] / 2, 0, -room[1] / 2]), np.array([room[0] / 2, room[2], room[1] / 2])
+    with np.errstate(divide="ignore", invalid="ignore"):
+        z = np.where(ray > 0, (high - v.c) / ray, (low - v.c) / ray).min(2)
+    return np.where((z > NEAR) & (z < FAR + 1), z, 0).astype(np.float32)
+
+
+class Together:
+    """Depth pictures of one room that check each other."""
+
+    def __init__(self, depths: Sequence[np.ndarray], views: Sequence[View], partners: Sequence[Sequence[int]]) -> None:
+        self.z, self.views, self.partners = np.stack(depths), views, [np.array(p, int) for p in partners]
+        self.r, self.c, self.k = np.array([v.r for v in views]), np.array([v.c for v in views]), np.array([v.k for v in views])
+
+    def votes(self, i: int, z: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
+        yes, no, o, v = np.zeros(z.shape, np.int32), np.zeros(z.shape, np.int32), self.partners[i], self.views[i]
         if len(o):
-            _vote(z, views[i].r, views[i].c, views[i].k, zs[o], rs[o], cs[o], ks[o], yes, no)
-        out.append(np.where((yes >= need) & (yes > no), z, 0).astype(np.float32))
-    return out
+            _vote(z, v.r, v.c, v.k, self.z[o], self.r[o], self.c[o], self.k[o], yes, no)
+        return yes, no
+
+    def check(self, room: Sequence[float]) -> None:
+        """Keeps only what at least two others confirm, and more of them confirm than look through it. On the walls, the floor and
+        the ceiling of the room one is enough."""
+        out = []
+        for i, z in enumerate(self.z):
+            yes, no = self.votes(i, z)
+            flat = np.abs(z - far_side(self.views[i], room)) < 0.04 + 0.02 * z
+            out.append(np.where(((yes >= 2) & (yes > no)) | ((yes >= 1) & flat & (yes >= no)), z, 0))
+        self.z = np.stack(out).astype(np.float32)

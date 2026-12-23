@@ -60,9 +60,73 @@ def nearest(xyz, half, w2c, k, shrink, h, w):
     return out
 
 
+def stack(small: Sequence[np.ndarray]) -> Tuple[np.ndarray, np.ndarray]:
+    """Small photos in one block (they may differ in shape), and their sizes."""
+    h, w = max(s.shape[0] for s in small), max(s.shape[1] for s in small)
+    out = np.zeros((len(small), h, w, 3), np.uint8)
+    for i, s in enumerate(small):
+        out[i, :s.shape[0], :s.shape[1]] = s
+    return out, np.array([s.shape[:2] for s in small])
+
+
 @nb.njit(parallel=True, cache=True, fastmath=True)
-def choose(xyz, normal, w2c, k, sharp, front, shrink):
-    """The best KEEP photos for every tile: numbers (-1 = none) and scores."""
+def common(xyz, normal, w2c, k, front, shrink, small, shape, gain, near):
+    """What the photos that can see a tile agree on: the middle colour, how many photos see it, how many of them show about that
+    colour (within near), and from how far apart they look (degrees, about)."""
+    n, m = len(xyz), len(w2c)
+    colour, count, same, apart = np.zeros((n, 3), np.float32), np.zeros(n, np.int32), np.zeros(n, np.int32), np.zeros(n, np.float32)
+    h, w = front.shape[1], front.shape[2]
+    for i in nb.prange(n):
+        x, y, z = xyz[i, 0], xyz[i, 1], xyz[i, 2]
+        nx, ny, nz = normal[i, 0], normal[i, 1], normal[i, 2]
+        look, way, c = np.empty((3, m), np.float32), np.empty((m, 3), np.float32), 0
+        for f in range(m):
+            t = w2c[f]
+            d = t[2, 0] * x + t[2, 1] * y + t[2, 2] * z + t[2, 3]
+            if d < 0.2 or d > 7:
+                continue
+            px = (t[0, 0] * x + t[0, 1] * y + t[0, 2] * z + t[0, 3]) / d
+            py = (t[1, 0] * x + t[1, 1] * y + t[1, 2] * z + t[1, 3]) / d
+            u, v = px * k[f, 0] + k[f, 2], py * k[f, 1] + k[f, 3]
+            if min(u / k[f, 4], 1 - u / k[f, 4], v / k[f, 5], 1 - v / k[f, 5]) < 0.02:
+                continue
+            a = -((t[0, 0] * nx + t[0, 1] * ny + t[0, 2] * nz) * px + (t[1, 0] * nx + t[1, 1] * ny + t[1, 2] * nz) * py
+                  + (t[2, 0] * nx + t[2, 1] * ny + t[2, 2] * nz)) / np.sqrt(px * px + py * py + 1)
+            if a < 0.2:
+                continue
+            if front[f, min(h - 1, int(v / shrink)), min(w - 1, int(u / shrink))] < d - 0.035 - 2.2 * d * shrink / k[f, 0] * np.sqrt(1 - min(1.0, a) ** 2) / a:
+                continue
+            sh, sw = shape[f, 0], shape[f, 1]
+            u, v = min(max(u / k[f, 4] * sw - 0.5, 0.0), sw - 1.001), min(max(v / k[f, 5] * sh - 0.5, 0.0), sh - 1.001)
+            cc, rr = int(u), int(v)
+            e, g = u - cc, v - rr
+            for p in range(3):
+                look[p, c] = gain[f, p] * ((small[f, rr, cc, p] * (1 - e) + small[f, rr, cc + 1, p] * e) * (1 - g)
+                                           + (small[f, rr + 1, cc, p] * (1 - e) + small[f, rr + 1, cc + 1, p] * e) * g)
+            q = np.sqrt(px * px + py * py + 1)
+            for p in range(3):
+                way[c, p] = (t[0, p] * px + t[1, p] * py + t[2, p]) / q
+            c += 1
+        count[i] = c
+        if c == 0:
+            continue
+        for p in range(3):
+            s = np.sort(look[p, :c])
+            colour[i, p] = s[c // 2] if c % 2 else 0.5 * (s[c // 2 - 1] + s[c // 2])
+        sx = sy = sz = 0.0
+        for q in range(c):
+            if max(abs(look[0, q] - colour[i, 0]), abs(look[1, q] - colour[i, 1]), abs(look[2, q] - colour[i, 2])) < near:
+                same[i] += 1
+                sx, sy, sz = sx + way[q, 0], sy + way[q, 1], sz + way[q, 2]
+        if same[i]:
+            apart[i] = 2 * np.degrees(np.arccos(min(1.0, np.sqrt(sx * sx + sy * sy + sz * sz) / same[i])))
+    return colour, count, same, apart
+
+
+@nb.njit(parallel=True, cache=True, fastmath=True)
+def choose(xyz, normal, w2c, k, sharp, front, shrink, small=None, shape=None, gain=None, usual=None, limit=0.0):
+    """The best KEEP photos for every tile: numbers (-1 = none) and scores. With usual (the colours from common): photos that show
+    something quite different in that place are passed over, because somebody or something stood in front."""
     n, m = len(xyz), len(w2c)
     best = np.full((n, KEEP), -1, np.int32)
     score = np.zeros((n, KEEP), np.float32)
@@ -92,6 +156,11 @@ def choose(xyz, normal, w2c, k, sharp, front, shrink):
             c, r = min(w - 1, int(u / shrink)), min(h - 1, int(v / shrink))
             if front[f, r, c] < d - 0.035 - 2.2 * d * shrink / k[f, 0] * np.sqrt(1 - min(1.0, a) ** 2) / a:
                 continue                                                   # something stands in front
+            if usual is not None and usual[i, 0] >= 0:
+                c, r = min(shape[f, 1] - 1, int(u / k[f, 4] * shape[f, 1])), min(shape[f, 0] - 1, int(v / k[f, 5] * shape[f, 0]))
+                if max(abs(small[f, r, c, 0] * gain[f, 0] - usual[i, 0]), abs(small[f, r, c, 1] * gain[f, 1] - usual[i, 1]),
+                       abs(small[f, r, c, 2] * gain[f, 2] - usual[i, 2])) > limit:
+                    continue
             j = KEEP - 1
             while j > 0 and s > score[i, j - 1]:
                 score[i, j], best[i, j] = score[i, j - 1], best[i, j - 1]
