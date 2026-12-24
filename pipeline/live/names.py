@@ -13,6 +13,7 @@ import cv2
 import numpy as np
 
 CELL = 0.05
+DEEP = 0.40                               # a table is at least this deep
 # name, height of the top (m), long side, short side, share of the rectangle that must be there, other words for the search
 LEVEL = (
     ("Bed", (0.30, 0.68), (1.55, 2.30), (0.60, 1.35), 0.55, ["sleep", "cot", "bunk", "mattress"]),
@@ -58,8 +59,11 @@ def find(xyz: np.ndarray, normal: np.ndarray, room: Sequence[float], voxel: floa
                 fill = len(i) * CELL ** 2 / (a * b)
                 if not (long[0] <= a <= long[1] and short[0] <= b <= short[1] and fill >= solid):
                     continue
+                top = float(np.median(q[part[cell(q)] == g, 1]))
+                if name == "Bed" and top > 0.6 and b < 0.75:           # as high as a desk and no wider: two desks side by side
+                    continue
                 item = dict(name=name, x=float((cx + 0.5) * CELL - l / 2), z=float((cz + 0.5) * CELL - w / 2), length=float(a),
-                            width=float(b), turn=float(turn % 180), y0=0.0 if name != "Upper bunk" else float(y - 0.3), y1=float(y),
+                            width=float(b), turn=float(turn % 180), y0=0.0 if name != "Upper bunk" else top - 0.3, y1=top,
                             sure=float(min(1, fill)), aliases=words)
                 best.append((len(i) * fill, item, part == g))
         for _, item, where in sorted(best, key=lambda t: -t[0]):
@@ -71,9 +75,10 @@ def find(xyz: np.ndarray, normal: np.ndarray, room: Sequence[float], voxel: floa
             out.append(item)
             if name != "Upper bunk":
                 taken |= cv2.dilate(where.astype(np.uint8), np.ones((3, 3), np.uint8)) > 0
-    out = join(out)
-    out += [c for c in cupboards(xyz, normal, room, voxel)
+    tall = [c for c in cupboards(xyz, normal, room, voxel)
             if not any(inside(o, c["x"], c["z"], -0.1) for o in out if o["name"] == "Bed")]
+    out = [o for o in join(out) if o["name"] != "Table" or (o["width"] >= DEEP and not any(inside(c, o["x"], o["z"]) for c in tall))]
+    out += tall                                                        # a shelf, a window sill and a board in a cupboard are no tables
     # a lower bed under an upper one is one bunk bed
     for up in [o for o in out if o["name"] == "Upper bunk"]:
         low = [o for o in out if o["name"] == "Bed" and np.hypot(o["x"] - up["x"], o["z"] - up["z"]) < 0.5]
@@ -94,7 +99,7 @@ def join(items: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
     out: List[Dict[str, Any]] = []
     for item in sorted(items, key=lambda o: -o["length"] * o["width"]):
         near = [o for o in out if o["name"] == item["name"] == "Table" and abs(o["y1"] - item["y1"]) < 0.16
-                and inside(o, item["x"], item["z"], 0.12 + item["width"] / 2)]
+                and inside(o, item["x"], item["z"], 0.2 + item["width"] / 2)]
         if not near:
             out.append(item)
             continue

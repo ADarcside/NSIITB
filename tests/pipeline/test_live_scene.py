@@ -32,6 +32,25 @@ def test_room_is_measured_and_named(built_once):
     assert [r["scene_id"] for r in menu["rooms"]] == [built_once.name]
 
 
+def test_desks_and_shelves_are_told_apart():
+    from pipeline.live import names
+
+    def level(x, z, y):                                                # a flat top, points every 2 cm
+        g = np.stack(np.meshgrid(np.arange(*x, 0.02), [y], np.arange(*z, 0.02), indexing="ij"), -1).reshape(-1, 3)
+        return g, np.tile([0.0, 1.0, 0.0], (len(g), 1))
+
+    def front(x, z):                                                   # a cupboard door that faces -z
+        g = np.stack(np.meshgrid(np.arange(*x, 0.02), np.arange(0.0, 2.0, 0.02), [z], indexing="ij"), -1).reshape(-1, 3)
+        return g, np.tile([0.0, 0.0, -1.0], (len(g), 1))
+
+    parts = [level((-2.8, -0.8), (-1.9, -1.25), 0.66),                 # two desks side by side, no bed
+             level((0.5, 0.95), (-1.9, -1.35), 0.75), level((1.05, 1.5), (-1.9, -1.35), 0.8),        # one desk with a pile on it
+             front((-1.0, 1.0), 1.4), level((-0.6, 0.2), (1.45, 1.95), 0.85),        # a cupboard and a board inside it
+             level((2.0, 2.9), (1.62, 1.95), 0.9)]                     # a window sill
+    found = names.find(np.concatenate([p for p, _ in parts]), np.concatenate([n for _, n in parts]), (6.0, 4.0, 2.8), 0.02)
+    assert sorted(t["name"] for t in found) == ["Cupboard", "Table 1", "Table 2"]
+
+
 def test_half_filmed_room_keeps_its_size_and_says_what_is_missing(tmp_path):
     looks = [camera(1.4 + 0.3 * np.sin(a), 0.5, -90 + b, p) for a in range(4) for b in (-60, -30, 0, 30, 60) for p in (-25, 5)]
     out = build(record(tmp_path / "c", looks), tmp_path / "site", polish=0, exact=False, log=quiet)
