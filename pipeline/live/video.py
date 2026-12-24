@@ -23,6 +23,7 @@ import numpy as np
 
 from pipeline import scan as sc
 from pipeline.live import stereo
+from pipeline.live.film import normal, open_film
 from pipeline.live.livemap import LiveMap
 from pipeline.live.session import CaptureError, Session, Writer, read_picture, unbend
 from pipeline.live.track import Track, follow
@@ -55,7 +56,7 @@ def pictures(film: Union[str, Path], into: Path, log: Log = lambda text: None) -
         film = copy
     into.mkdir(parents=True, exist_ok=True)
     try:
-        cap = cv2.VideoCapture(str(film))
+        cap, _ = open_film(film)
         if not cap.isOpened():
             raise CaptureError("This film cannot be opened. Save it as .mp4 (H.264) and try again")
         rate, frames = cap.get(cv2.CAP_PROP_FPS) or 30.0, cap.get(cv2.CAP_PROP_FRAME_COUNT)
@@ -83,10 +84,10 @@ def _sharp(img: np.ndarray) -> float:
     return float(cv2.Laplacian(cv2.cvtColor(small, cv2.COLOR_BGR2GRAY), cv2.CV_32F).var())
 
 
-def _keep(img: np.ndarray, file: Path) -> None:
+def _keep(img: np.ndarray, file: Path, how: int) -> None:
     s = SIZE / max(img.shape[:2])
     img = cv2.resize(img, None, fx=s, fy=s, interpolation=cv2.INTER_AREA) if s < 1 else img
-    file.write_bytes(cv2.imencode(".jpg", img, [cv2.IMWRITE_JPEG_QUALITY, 92])[1].tobytes())
+    file.write_bytes(cv2.imencode(".jpg", normal(img, how), [cv2.IMWRITE_JPEG_QUALITY, 92])[1].tobytes())
 
 
 def _long(film: Path, into: Path, seconds: float) -> List[Picture]:
@@ -96,7 +97,7 @@ def _long(film: Path, into: Path, seconds: float) -> List[Picture]:
     readers = max(1, min(6, os.cpu_count() or 1))
 
     def read(part: np.ndarray) -> List[Picture]:
-        out, cap = [], cv2.VideoCapture(str(film))
+        out, (cap, how) = [], open_film(film)
         try:
             for i in part:
                 cap.set(cv2.CAP_PROP_POS_MSEC, float(times[i]) * 1000)
@@ -110,7 +111,7 @@ def _long(film: Path, into: Path, seconds: float) -> List[Picture]:
                         best = (sharp, img)
                 if best[1] is not None:
                     file = into / f"{i + 1:06d}.jpg"
-                    _keep(best[1], file)
+                    _keep(best[1], file, how)
                     out.append(Picture(float(times[i]), file))
         finally:
             cap.release()
@@ -121,7 +122,7 @@ def _long(film: Path, into: Path, seconds: float) -> List[Picture]:
 
 def _short(film: Path, into: Path, rate: float, share: float = 0.07) -> List[Picture]:
     """A new picture whenever the view has moved by a part of the picture, or after 0.6 s."""
-    cap = cv2.VideoCapture(str(film))
+    cap, how = open_film(film)
     skip = max(1, round(rate / 12))
     out: List[Tuple[Picture, float]] = []
     before: Optional[np.ndarray] = None
@@ -147,7 +148,7 @@ def _short(film: Path, into: Path, rate: float, share: float = 0.07) -> List[Pic
                 late = [w for w in waiting if w[2] >= 0.6 * since] or waiting[-1:]
                 _, at, way, img = max(late, key=lambda w: w[0])
                 file = into / f"{len(out) + 1:06d}.jpg"
-                _keep(img, file)
+                _keep(img, file, how)
                 out.append((Picture(at, file), way))
                 since, last = since - way, at
                 waiting = [(a, b, c - way, d) for a, b, c, d in waiting if b > at]

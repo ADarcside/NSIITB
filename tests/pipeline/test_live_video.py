@@ -1,6 +1,7 @@
 """An ordinary film becomes a measured room, or an honest sketch (pipeline/live/video.py, track.py, stereo.py, sketch.py)."""
 
 import json
+import struct
 
 import cv2
 import numpy as np
@@ -82,6 +83,46 @@ def test_long_film_is_read_in_places(tmp_path, monkeypatch):
         a = cv2.imread(str(p.file)).astype(float)
         off = [np.abs(a - picture(q, LENS, busy=True)[0][:, :, ::-1]).mean() for q in way(60)]
         assert abs(int(np.argmin(off)) - p.t * 10) < 4
+
+
+def test_hdr_film_is_read_as_filmed_and_not_changed(tmp_path):
+    from pipeline.live import film as hdr_film
+
+    def box(kind, inside):
+        return struct.pack(">I4s", 8 + len(inside), kind) + inside
+
+    def numbers(data, bit):                                            # colours, brightness and matrix as eight bits each
+        bits = "".join(f"{b:08b}" for b in data)
+        return [int(bits[bit + 8 * i:bit + 8 * i + 8], 2) for i in range(3)]
+
+    bits = "1011" * 9 + "00001001" + "00010010" + "00001001" + "0110"  # the numbers do not start at a whole byte
+    sps = bytes(int(bits[i:i + 8], 2) for i in range(0, len(bits), 8))
+    path = tmp_path / "IMG_0001.MOV"
+    path.write_bytes(box(b"ftyp", b"qt  ") + box(b"mdat", bytes(999)) + box(b"moov", box(b"colr", b"nclc" + struct.pack(">HHH", 9, 18, 9)) + box(b"hvcC", sps)))
+    before = path.read_bytes()
+    how, other = hdr_film.hdr(path)
+    assert how == hdr_film.HLG
+    f = hdr_film._AsFilmed(path, other)
+    read = b"".join(iter(lambda: f.read(7), b""))
+    f.close()
+    at = before.index(b"colr") + 8
+    assert struct.unpack(">HHH", read[at:at + 6]) == (1, 1, 9)
+    at = before.index(b"hvcC") + 4
+    assert numbers(before[at:], 36) == [9, 18, 9] and numbers(read[at:], 36) == [1, 1, 9]
+    assert len(read) == len(before) and path.read_bytes() == before
+    assert hdr_film.hdr(film(tmp_path / "film.mp4", way(3))) == (0, {})
+
+
+@pytest.mark.parametrize("how, wall", [(18, 191), (16, 148)])          # a white wall in both kinds of HDR
+def test_hdr_colours_look_normal(how, wall):
+    from pipeline.live.film import normal
+    grey = normal(np.repeat(np.arange(256, dtype=np.uint8), 3).reshape(1, 256, 3), how)[0].astype(int)
+    assert (np.ptp(grey, axis=1) <= 2).all() and (np.diff(grey[:, 1]) >= 0).all()
+    assert 210 < grey[wall, 1] < 240 and grey[wall + 40, 1] > grey[wall, 1] + 8       # what is brighter than a wall still differs
+    b, g, r = normal(np.uint8([[[wall - 36, wall - 24, wall - 12]]]), how)[0, 0].astype(int)
+    assert r > g + 10 and g > b + 10
+    img = np.uint8([[[1, 2, 3]]])
+    assert normal(img, 0) is img
 
 
 def test_sketch_is_marked_and_has_no_places(tmp_path):
