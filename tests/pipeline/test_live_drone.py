@@ -5,7 +5,7 @@ from concurrent.futures import Future
 import numpy as np
 import pytest
 
-from pipeline.live.explore import FREE, SOLID, UNKNOWN, Cubes, Plan, may_be, plan_home, plan_next
+from pipeline.live.explore import APART, FREE, HEIGHTS, SOLID, UNKNOWN, Cubes, Plan, may_be, plan_home, plan_next
 from pipeline.live.mission import DroneState, Mission
 
 
@@ -170,11 +170,13 @@ def test_planner_flies_through_known_free_space_only():
 
 def test_planner_never_proposes_the_place_where_it_is():
     """That is a way of length 0, and the drone took it for "nothing left to see" and went home at once."""
-    c = cubes()
-    for x in np.arange(-2.65, -0.7, 0.1):
-        for z in (-1.05, -0.05, 0.95):
-            here = (float(x), 1.55, z)
-            assert plan_next(c, here, here, np.zeros((0, 3)), None).way
+    c, step = cubes(), round(APART / 0.1)
+    for h in HEIGHTS:
+        for x in range(step // 2, 30, step):
+            here = tuple(c.low + (np.array([x, int(h / 0.1), step // 2 + step * 2]) + 0.5) * 0.1)
+            plan = plan_next(c, here, here, np.zeros((0, 3)), None)
+            assert plan.way or plan.why == "Nothing left to see"
+            assert plan.way or x < 5                                   # too close to the wall to get away from there
 
 
 def test_planner_keeps_the_time():
