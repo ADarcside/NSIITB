@@ -69,6 +69,36 @@ python -m pipeline.live.gpu <capture folder> --site ../namma-space
 
 Floor map, names and NOT SEEN signs stay as they are. **We have not run this step on a card yet**; the parts before and after the training are tested with a stand-in.
 
+## What was tested, and what was not
+
+Everything here was measured with **simulated recordings**: a stand-in phone, film camera or drone that moves through our own finished rooms, with shaking hands, smeared and noisy pictures, drifting positions and rough depth. So the true room is known and every result can be compared with it. The computer had two processor cores, 8 GB of memory and no graphics card.
+
+| Recording | Room can be walked in | Picture finished | Measured size (true size) |
+| --- | --- | --- | --- |
+| Phone, K-720, 1.5 minutes | 45 s after DONE | 10 min | 6.35 x 3.88 x 2.78 m (6.36 x 3.93 x 2.82) |
+| Phone, Room 3 | about the same | 10 min | 6.14 x 3.46 x 2.81 m (6.09 x 3.42 x 2.85) |
+| Phone, hall IIT Bombay | about 1.5 min | not timed | 15.96 x 9.81 x 2.93 m (16.0 x 9.7 x 3.05) |
+| Drone, K-720, 90 s flight | about 1 min | 10 min | 6.32 x 3.82 x 2.68 m |
+| Old film, K-720, 100 s | sketch after 13 s, measured room after 5 to 10 min | 10 min more | 6.41 x 3.93 m, height from the tape |
+
+A film of 8 minutes needs about 10 minutes until the measured room is there, longer films hardly more, because at most 900 pictures are used.
+
+The picture was compared with the true one from the same places (1.0 = as sharp as the true picture): sharpness 0.70 in K-720 and 0.83 in Room 3 from the phone, 0.63 from the old film, 0.64 from the drone. Plain walls and the outlines of thin things are still rougher than in a room trained for hours on a graphics card.
+
+Flights in simulation, with the time limit that was set. None of them touched anything:
+
+| Space | Limit | Landed after | Seen well enough |
+| --- | --- | --- | --- |
+| K-720 | 60 s | 52 s | 61 percent |
+| K-720 | 90 s | 85 s | 80 percent |
+| Room 3 | 90 s | 85 s | 75 percent |
+| Hall, IIT Bombay | 180 s | 173 s | 58 percent |
+| Corridor, IIT Bombay | 180 s | 172 s | 55 percent |
+
+Also tested: wrong tape sizes (up to 30 percent off, or in feet), half a room filmed, a recording that broke off and went on, dark, shaky, sped-up, cut and turned films, sound and text files, two phones at once, a program that was killed in the middle. The tests in `tests/pipeline` run on Windows and Linux after every push.
+
+**Not tested: a real phone, a real film, a graphics card, a real drone.** The first thing to try is an old video on the laptop page, then a phone in one room.
+
 ## What it never does
 
 - It does not invent walls. What nobody filmed is grey with orange stripes and says **NOT SEEN**.
