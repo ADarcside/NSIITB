@@ -22,6 +22,7 @@ const mul = (a, b) => { const o = new Float32Array(16); for (let c = 0; c < 4; c
 // ---------- screens before and after filming ----------
 
 async function home() {
+  const can = await supported();
   const all = await store.rooms(), waiting = all.filter(r => !r.job), name = `Room ${all.length + 1}`;
   const size = ['Length', 'Width', 'Height'].map(t => el('input', { type: 'number', inputMode: 'decimal', step: '0.01', min: '1', max: '200', placeholder: 'm', ariaLabel: `${t} in metres` }));
   const box = el('details', { className: 'card' }, el('summary', {}, 'Room size, if you know it'),
@@ -29,7 +30,6 @@ async function home() {
   const given = () => { const v = size.map(e => parseFloat(e.value)); return v.every(x => x >= 1 && x <= 200) ? v : null; };
   const start = button('START', () => film({ id: store.newId(), name, size: given(), started: Date.now(), seconds: 0, part: 0, next: 1, marks: [], joins: {} }), true);
   const video = el('input', { type: 'file', accept: 'video/*', hidden: true, onchange: () => video.files[0] && sendVideo(video.files[0], name, given()) });
-  const can = await supported();
   show(el('h1', {}, can ? 'Stand in the doorway' : 'Film a normal video'),
     el('p', {}, can ? 'Hold the phone upright. Press START, then walk slowly through the room.'
       : 'This phone cannot measure while filming. Walk slowly through the room with the normal camera, then send the video from here.'),

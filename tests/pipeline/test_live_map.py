@@ -82,3 +82,16 @@ def test_outline_and_hints(tmp_path):
     o = part["outline"]
     assert np.allclose(sorted([o["x1"] - o["x0"], o["z1"] - o["z0"]]), sorted(SIZE[:2]), atol=0.15)       # known before it was seen
     assert part["hint"]["text"] in ("Turn left", "Turn right", "Turn around", "Tilt down", "Tilt up")
+
+
+@pytest.mark.skipif(not NODE, reason="needs Node")
+@pytest.mark.parametrize("can, says", [("1", ("Stand in the doorway", "START", "PHONE CHECK", "Room 3")), ("0", ("Film a normal video", "SEND A VIDEO"))])
+def test_first_screen_of_the_phone_page(tmp_path, can, says):
+    """Two rooms are on the phone already, one of them not built yet."""
+    page = Path(__file__).parents[2] / "pipeline" / "live" / "page"
+    shutil.copytree(page / "capture", tmp_path / "capture")
+    (tmp_path / "package.json").write_text('{"type": "module"}')
+    rooms = [dict(id="a", name="Room 1", seconds=61, job="j"), dict(id="b", name="Room 3", seconds=75)]
+    (tmp_path / "capture" / "store.js").write_text(f"export const rooms = async () => {json.dumps(rooms)}, newId = () => 'c';")
+    out = subprocess.run([NODE, str(RUN.with_name("open_page.mjs")), str(tmp_path), can], capture_output=True, text=True, encoding="utf-8", timeout=60)
+    assert out.returncode == 0 and all(s in out.stdout for s in says), out.stdout + out.stderr
