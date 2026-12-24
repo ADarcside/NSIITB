@@ -413,7 +413,8 @@ def improve(p: Painter, photos: Photos, depth: Callable[[int], Optional[np.ndarr
     some = use[pace <= max(np.quantile(pace, 0.15), min(np.quantile(pace, 0.3), 3 / paint.EXPOSURE))]        # quiet moments
     done = learn(max(80, 0.1 * rounds * n), 0.5, (1.6, 1.3), (1.0, 0.8), 0.05)
     photos.exposure = exposed(p, photos, use, log)
-    photos.choose(12, 5)
+    still = not photos.exposure                                        # nothing is smeared: many views of a place are worth more than the best few
+    photos.choose(*((40, 40, 0.05) if still else (12, 5)))
     some = use
     bag.clear()
     done += learn(0.3 * rounds * n, 0.5, (1.6, 1.2), (1.0, 0.7), 0.12)
@@ -425,10 +426,11 @@ def improve(p: Painter, photos: Photos, depth: Callable[[int], Optional[np.ndarr
 
     groups = find(p, photos, use[::max(1, len(use) // 45)])
     moved = aim(p, photos, use, 1)
-    photos.choose(7, 3)
+    if not still:
+        photos.choose(7, 3)
     done = learn(1.5 * rounds * n, 1.0, (1.0, 0.7), (0.3, 0.15), 0.6, 0.25)
     before = clock()
-    finer = cut(p, photos, use[::2], most)
+    finer = 0 if still else cut(p, photos, use[::2], most)             # sharp photos gain nothing from it, it only adds noise
     log(f"{done} steps at full size, cameras put right by {moved:.1f} pixels, {before}; {finer:,} splats more, {clock()}")
     done = learn(3.0 * rounds * n, 1.0, (1.0, 0.25), (0.25, 0.05), 0.95, 0.25)
     kinds = {k: sum(g.kind == k for g in groups) for k in KINDS}
