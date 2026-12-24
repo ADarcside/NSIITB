@@ -21,7 +21,7 @@ The `namma-space` site has to lie next to this folder, or give its place with `-
 
 ## Phone
 
-1. Copy `pipeline/live/page/capture.html`, `capture-sw.js` and the folder `capture/` into `round2/` of the hosted site once. Chrome only gives position and depth to a page with https.
+1. The page for the phone is on the hosted site: <https://adarcside.github.io/namma-space/round2/capture.html>. Chrome only gives position and depth to a page with https. After a change to the page, copy `pipeline/live/page/capture.html`, `capture-sw.js` and the folder `capture/` into `round2/` of the site again.
 2. Laptop and phone in the same Wi-Fi (the phone's own hotspot is best). Press **Phone** on the laptop and scan the code. After the first visit the page also opens without internet.
 3. Press **PHONE CHECK** once on a new phone. It says whether position, picture and depth work.
 4. Stand in the doorway, press **START**, walk slowly. Green is measured, orange is missing, the arrow shows the way to the next gap. Nothing has to be typed; the size of the room can be given, but does not have to be.
