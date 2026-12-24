@@ -343,6 +343,22 @@ def aim(p: Painter, photos: Photos, use: Sequence[int], rounds: int = 2, part: f
     return float(np.median(way)) if way else 0.0
 
 
+def drop_ghosts(p: Painter, photos: Photos, depth: Callable[[int], Optional[np.ndarray]], use: Sequence[int], share: float = 0.2) -> int:
+    """Removes splats where no surface can be, because the depth pictures look right past them. Walls stay."""
+    got = [(i, depth(i)) for i in use[::-(-len(use) // 200) or 1]]
+    got = [(i, d) for i, d in got if d is not None]
+    got = [(i, d) for i, d in got if d.shape == got[0][1].shape]
+    rows = np.nonzero(p.free > 0.5)[0]
+    if len(got) < 12 or not len(rows):
+        return 0
+    k = np.array([photos.k[i] * (d.shape[1] / photos.k[i][4]) for i, d in got])
+    past, there = paint.look_past(p.xyz[rows].astype(float), np.array([photos.w2c[i] for i, _ in got]), k, np.stack([d for _, d in got]).astype(np.float32))
+    gone = np.zeros(len(p.xyz), bool)
+    gone[rows] = past > share * (past + there)
+    p.drop(gone)
+    return int(gone.sum())
+
+
 def cut(p: Painter, photos: Photos, use: Sequence[int], most: int, coarse: float = 0.9, plain: float = 0.4) -> int:
     """Splats that are coarser than a pixel of the best photo are cut in halves, those with the largest difference to the photos
     first, until there are most splats. Plain places are left alone."""
@@ -422,6 +438,7 @@ def improve(p: Painter, photos: Photos, depth: Callable[[int], Optional[np.ndarr
     moved = aim(p, photos, use)
     done += learn(0.6 * rounds * n, 0.5, (1.4, 0.7), (0.7, 0.3), 0.33, 0.6)
     p.drop((p.op < 0.05) & (p.free >= 0))
+    gone = drop_ghosts(p, photos, depth, use)
     log(f"whole room: {done} steps, {new:,} splats added in holes, cameras put right by {moved:.1f} pixels, {clock()}")
 
     groups = find(p, photos, use[::max(1, len(use) // 45)])
@@ -436,5 +453,7 @@ def improve(p: Painter, photos: Photos, depth: Callable[[int], Optional[np.ndarr
     kinds = {k: sum(g.kind == k for g in groups) for k in KINDS}
     log(f"details: {len(groups)} groups (" + ", ".join(f"{v} {k}s" for k, v in kinds.items() if v) + f"), {done} steps, {clock()}")
     p.drop((p.op < 0.05) & (p.free >= 0))
+    gone += drop_ghosts(p, photos, depth, use)
+    log(f"{gone:,} splats that hung in the air removed")
     calm(p)
     return groups

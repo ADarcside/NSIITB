@@ -231,6 +231,17 @@ def test_brightness_of_photos_is_evened_out():
     assert (left - left.mean(0)).std() < 0.01
 
 
+def test_what_the_depth_pictures_look_past_is_no_surface():
+    from pipeline.live import paint
+    from pipeline.live.testroom import KD, picture
+    poses = walk(60)
+    depths = np.stack([picture(p, KD)[1] for p in poses])
+    air = np.array([[x, y, z] for x in (-1.5, -0.8, 0.0) for y in (1.3, 1.5, 1.7) for z in (0.4, 0.9)])
+    real = np.array([[-2.5, y, z] for y in (0.9, 1.4) for z in (0.0, 0.6, 1.2)] + [[x, 0.55, z] for x in (-2.0, -1.0) for z in (-1.4, -1.0)])
+    past, there = paint.look_past(np.r_[air, real], np.array([paint.to_view(p) for p in poses]), np.tile(KD, (60, 1)), depths)
+    ghost = past > 0.2 * (past + there)
+    assert ghost[:len(air)].all() and not ghost[len(air):].any() and (there[len(air):] > 0).all()
+
 def test_smeared_photos_make_a_sharp_room(tmp_path, monkeypatch):
     """The hand turns by about 30 degrees per second and every photo takes 1/30 s."""
     from pipeline.live import details

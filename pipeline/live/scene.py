@@ -76,6 +76,23 @@ def without_crumbs(shape: Shape, voxel: float, least: float = 0.07) -> Shape:
     return Shape(*(v[keep] for v in shape))
 
 
+def room_view(pose: np.ndarray, fit: sc.Fit) -> np.ndarray:
+    """World to camera of a picture, in the frame of the room."""
+    p = np.eye(4)
+    p[:3, :3], p[:3, 3] = fit.matrix[:3, :3] / fit.scale @ pose[:3, :3], fit.matrix[:3, :3] @ pose[:3, 3] + fit.matrix[:3, 3]
+    return paint.to_view(p)
+
+
+def ghosts(points: np.ndarray, session: Session, fit: sc.Fit, most: int = 200, share: float = 0.2) -> np.ndarray:
+    """True for points where no surface can be: the depth pictures see one at the outline of a thing, but others look right past it."""
+    frames = list(session.with_depth())
+    got = [(f, f.read_depth()) for f in frames[::-(-len(frames) // most) or 1]]
+    got = [(f, d) for f, d in got if d is not None and d.shape == got[0][1].shape]
+    past, there = paint.look_past(points, np.array([room_view(f.pose, fit) for f, _ in got]), np.array([f.kd for f, _ in got], float),
+                                  np.stack([d for _, d in got]) * np.float32(fit.scale))
+    return past > share * (past + there)
+
+
 def flatten(shape: Shape, room: Sequence[float], reach: float = 0.10, wide: float = 0.03, cell: float = 0.025) -> Tuple[Shape, np.ndarray]:
     """Tiles close to a wall, the floor or the ceiling become one calm surface. It follows what was measured there: real walls are
     seldom exactly straight, and a poster that hangs a few centimetres off its place looks double as soon as one walks.
@@ -304,13 +321,7 @@ def views_in_room(session: Session, fit: sc.Fit, most: int = 400) -> Tuple[List[
         groups = np.array_split(np.arange(len(frames)), most)
         pick = [int(g[np.argmax(sharp[g])]) for g in groups]
         frames, small, sharp = [frames[i] for i in pick], [small[i] for i in pick], sharp[pick]
-    r = fit.matrix[:3, :3] / fit.scale
-    w2c = []
-    for f in frames:
-        pose = np.eye(4)
-        pose[:3, :3], pose[:3, 3] = r @ f.pose[:3, :3], fit.matrix[:3, :3] @ f.pose[:3, 3] + fit.matrix[:3, 3]
-        w2c.append(paint.to_view(pose))
-    return frames, paint.Views(np.array(w2c), np.array([f.k for f in frames], float), sharp.astype(np.float32),
+    return frames, paint.Views(np.array([room_view(f.pose, fit) for f in frames]), np.array([f.k for f in frames], float), sharp.astype(np.float32),
                                np.array([move[f.i] * [1, 1, 1, fit.scale, fit.scale, fit.scale] for f in frames])), small
 
 
@@ -492,6 +503,7 @@ def build(session: Session, site: Union[str, Path], name: Optional[str] = None, 
     keep = drop_specks(shape, on, voxel)
     inside = (np.abs(shape.xyz[:, 0]) < room[0] / 2 + 1.5) & (np.abs(shape.xyz[:, 2]) < room[1] / 2 + 1.5)
     keep &= inside & (shape.xyz[:, 1] > -0.3) & (shape.xyz[:, 1] < room[2] + 0.3)
+    keep[on < 0] &= ~ghosts(shape.xyz[on < 0], session, fit)
     shape, on = fill_gaps(Shape(*(v[keep] for v in shape)), on[keep], room, voxel)
     extra, plane = close_walls(shape, on, room, m, fit, least, room_state(m, fit, shape, room, least), voxel)
     blind = unknown_floor(m, fit, room, least)
@@ -512,11 +524,15 @@ def build(session: Session, site: Union[str, Path], name: Optional[str] = None, 
     colour[unseen] = mark(Shape(*(v[unseen] for v in whole)))
     open_ = ~behind(whole, made_up, room)                              # what stands behind furniture is not missing
     area = np.linalg.norm(whole.ua, axis=1) * np.linalg.norm(whole.va, axis=1)
-    bare = ~seen & ~made_up                                            # measured, but no photo shows it: colour of the nearest
+    bare, on = ~seen & ~made_up, np.r_[on, plane]                      # measured, but no photo shows it: colour of the nearest
     if bare.any() and seen.any():
         from scipy.spatial import cKDTree
-        near = cKDTree(whole.xyz[seen]).query(whole.xyz[bare], workers=-1)[1]
+        far, near = cKDTree(whole.xyz[seen]).query(whole.xyz[bare], workers=-1)
         colour[bare] = colour[seen].mean((1, 2))[near][:, None, None]
+        keep = np.ones(len(bare), bool)                                # nobody knows how things look there, so only a rim of it stays
+        keep[bare] = (far < 1.5 * voxel) | (on[bare] >= 0)
+        whole, colour, seen, made_up, unseen, open_, area, on = (
+            Shape(*(q[keep] for q in v)) if isinstance(v, Shape) else v[keep] for v in (whole, colour, seen, made_up, unseen, open_, area, on))
     say(f"colours taken from {len(frames)} photos")
     # first version
     real, limit = Shape(*(v[~unseen] for v in whole)), 7.0
@@ -530,7 +546,7 @@ def build(session: Session, site: Union[str, Path], name: Optional[str] = None, 
         signs = to_splats(Shape(*(v[unseen] for v in whole)), colour[unseen], rough)
     if keep_state is not None:
         keep_state.update(whole=whole, colour=colour, plain=unseen, made_up=made_up, frames=frames, views=views, gain=gain, room=room,
-                          fit=fit, front=front, shrink=shrink, full=full, on=np.r_[on, plane][~unseen])
+                          fit=fit, front=front, shrink=shrink, full=full, on=on[~unseen])
     lite = splats_in_room(to_splats(whole, colour, 1e9), stretch)
     final = [float(a * b) for a, b in zip(room, stretch[[0, 2, 1]])]
     first = splats_in_room(together(full, signs), stretch)
@@ -566,8 +582,8 @@ def build(session: Session, site: Union[str, Path], name: Optional[str] = None, 
 
     # better picture
     if polish > 0 and len(frames) >= 12:
-        photos = details.Photos([f.read_image() for f in frames], gain, views, real, front, shrink)
-        painter = Painter(full, np.where(np.r_[on, plane][~unseen][full["tile"]] < 0, 1, 0.15))          # walls stay calm
+        photos = details.Photos([f.read_image() for f in frames], gain, views, real, *in_front(whole, views))
+        painter = Painter(full, np.where(on[~unseen][full["tile"]] < 0, 1, 0.15))          # walls stay calm
 
         def depth(i: int) -> Optional[np.ndarray]:
             d = frames[i].read_depth()
