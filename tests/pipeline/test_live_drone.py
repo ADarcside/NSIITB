@@ -168,6 +168,15 @@ def test_planner_flies_through_known_free_space_only():
     assert may_be(c, c.cell(home), 0.4)[c.cell(home)]
 
 
+def test_planner_never_proposes_the_place_where_it_is():
+    """That is a way of length 0, and the drone took it for "nothing left to see" and went home at once."""
+    c = cubes()
+    for x in np.arange(-2.65, -0.7, 0.1):
+        for z in (-1.05, -0.05, 0.95):
+            here = (float(x), 1.55, z)
+            assert plan_next(c, here, here, np.zeros((0, 3)), None).way
+
+
 def test_planner_keeps_the_time():
     c = cubes()
     home = (-2.0, 1.5, 0.0)

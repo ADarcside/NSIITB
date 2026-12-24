@@ -224,7 +224,8 @@ def _plan(cubes: Cubes, here: Sequence[float], home: Sequence[float], stops: np.
     spots = np.array([(x, y, z) for y in high for x in range(step[0] // 2, go.shape[0], step[0]) for z in range(step[2] // 2, nz, step[2])])
     if len(spots):                                                     # where it has paused it has seen all there is to see
         off = np.linalg.norm((spots[:, None] + 0.5 - at[None]) * cubes.size, axis=2) if len(at) else np.full((len(spots), 1), 9.0)
-        spots = spots[np.isfinite(dist[number(spots)]) & (off.min(1) > 0.3)]
+        way = dist[number(spots)]
+        spots = spots[np.isfinite(way) & (way > 0) & (off.min(1) > 0.3)]          # 0: it is there already
     if not len(spots) or not len(target):
         return Plan([], 0.0, 0.0, captured, "Nothing left to see")
     spots = spots[np.lexsort((spots[:, 2], spots[:, 0], spots[:, 1]))]
