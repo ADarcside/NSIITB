@@ -77,7 +77,7 @@ class Flight:
         photo = s.flying and (stopped or np.linalg.norm(p - self._photo_at) > APART or self.t - self._photo_t > OFTEN)
         for look in self.drone.look(photo):
             with self.lock:
-                self.map.add(look.depth, look.pose, DEPTH)
+                self.map.add(look.guard, look.pose, DEPTH)
             if photo:
                 self.writer.add(self.t, look.pose, look.photo, PHOTO, look.depth, DEPTH)
         if photo:

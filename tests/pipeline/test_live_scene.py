@@ -103,6 +103,8 @@ def test_a_wrong_tape_is_noticed(tape, says):
     axis, way = rng.integers(0, 3, len(u)), rng.choice([-1, 1], len(u))
     normal = np.zeros_like(u)
     u[np.arange(len(u)), axis], normal[np.arange(len(u)), axis] = way * size[axis] / 2, -way
+    window = rng.random(len(u)) < 0.02                                 # a little is seen of what lies outside
+    u[window] = [size[0] / 2, 0, 0] + rng.uniform([0.5, -0.8, 0], [2.5, 0.8, 1.2], (window.sum(), 3))
     turn = Rotation.from_euler("y", 8, degrees=True).as_matrix()       # nobody starts exactly along a wall
     xyz = (u[:, [0, 2, 1]] + [0, size[2] / 2, 0] + rng.normal(0, 0.015, u.shape)) @ turn.T
     fit = sc.solve(dict(xyz=xyz, normal=normal[:, [0, 2, 1]] @ turn.T, alpha=np.ones(len(u)), rgb=np.full(u.shape, 0.5)), tape, up=np.array([0.0, 1, 0]), metres=True)

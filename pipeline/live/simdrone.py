@@ -38,8 +38,9 @@ REACH = 8.0                               # the depth sensors see this far, alth
 
 class Look(NamedTuple):
     pose: np.ndarray                      # where the camera believes it is, camera to room
-    depth: np.ndarray
+    depth: np.ndarray                     # for the recording
     photo: Optional[bytes]
+    guard: np.ndarray                     # for the flight: also stops at things that are see-through in the scan, but not in life
 
 
 def solid_cubes(scene: Path) -> Tuple[np.ndarray, np.ndarray]:
@@ -248,8 +249,6 @@ class SimDrone:
             got = self.rough.draw(w2c, DEPTH)
             self.rough.rgb = self.colours
             d = np.where(got[..., 3] > 0.6, got[..., 0] / np.maximum(got[..., 3], 1e-3), 0)
-            cube = first_cube(self.solid, self.low, real[:3, :3], real[:3, 3], np.array(DEPTH), REACH)
-            d = np.where((cube < REACH) & ((d == 0) | (d > cube + 0.3)), cube, d)      # scans are see-through from behind, things are not
             d = d * (1 + self.rng.normal(0, 0.004)) + self.rng.normal(0, 1, d.shape) * (0.004 + 0.006 * d * d) * (d > 0)
             d[(d < 0.25) | (d > REACH)] = 0
             jpg = None
@@ -257,10 +256,12 @@ class SimDrone:
                 img = self.painter.draw(w2c, PHOTO)[..., :3]
                 img = np.clip(img * 255 * (1 + self.rng.normal(0, 0.02)) + self.rng.normal(0, 1.5, img.shape), 0, 255).astype(np.uint8)
                 jpg = cv2.imencode(".jpg", cv2.cvtColor(img, cv2.COLOR_RGB2BGR), [cv2.IMWRITE_JPEG_QUALITY, 90])[1].tobytes()
-            seen = d[d > 0]
+            cube = first_cube(self.solid, self.low, real[:3, :3], real[:3, 3], np.array(DEPTH), REACH)
+            guard = np.where((cube < REACH) & ((d == 0) | (d > cube + 0.3)), cube, d).astype(np.float32)
+            seen = guard[guard > 0]
             if len(seen) > 50:
                 close.append(float(np.partition(seen, 20)[20]))
-            out.append(Look(_pose(self.true + self.off, yaw + self.yaw_off, tilt), d.astype(np.float32), jpg))
+            out.append(Look(_pose(self.true + self.off, yaw + self.yaw_off, tilt), d.astype(np.float32), jpg, guard))
         self.near = min(close, default=9.0)
         return out
 

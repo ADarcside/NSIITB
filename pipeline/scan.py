@@ -347,9 +347,10 @@ class End(NamedTuple):
         return self.cover >= 0.17 and self.square >= 0.3
 
 
-def outer_wall(along, facing, axis, way, behind=0.015) -> End:
-    """What looks like a wall at one end of a side (way -1 or 1): it faces into the room, covers part of the end, and hardly
-    anything lies behind it. In metres."""
+def outer_wall(along, facing, axis, way, slack=0.03, most=0.12) -> End:
+    """What looks like a wall at one end of a side (way -1 or 1): it faces into the room, covers part of the end, and not much lies
+    behind it. Through a window or an open door a little always does. slack: share of points behind it that halves its chance, about;
+    most: more than this rules it out. In metres."""
     v = way * along[:, axis]
     order, n = np.sort(v), len(v)
     where, cells = np.zeros(n, int), 1
@@ -360,24 +361,25 @@ def outer_wall(along, facing, axis, way, behind=0.015) -> End:
         cells *= count
     cells = min(cells, 1.15 * len(np.unique(where)))                   # a corridor with a bend does not fill its box
     inward = np.ones(n, bool) if facing is None else -way * facing[:, axis] > 0.7
-    best, place = 0.0, float(order[int(0.99 * (n - 1))])
+    best, found, place = 0.0, 0.0, float(order[int(0.99 * (n - 1))])
     for at in np.arange(order[int(0.998 * (n - 1))], order[0], -0.025):
-        if n - np.searchsorted(order, at + 0.12) > behind * n:
+        behind = (n - np.searchsorted(order, at + 0.12)) / n
+        if behind > most:
             break
         on = inward & (np.abs(v - at) < 0.08)
         cover = len(np.unique(where[on])) / cells
-        if cover > 1.02 * best:
-            best, place = cover, float(np.median(v[on]))
+        if cover * np.exp(-behind / slack) > 1.02 * best:
+            best, found, place = cover * np.exp(-behind / slack), cover, float(np.median(v[on]))
     near = np.abs(v - place) < 0.08
     place = float(np.median(v[near & inward])) if (near & inward).any() else place
-    return End(way * place, best, float((near & inward).sum() / max(near.sum(), 1)))
+    return End(way * place, found, float((near & inward).sum() / max(near.sum(), 1)))
 
 
 def walls_in_metres(along, facing, size, pair):
     """Floor, ceiling and walls of a scan that is already in metres and stands upright. Every side is measured by itself; the size
     from the tape only decides where nobody filmed the end. pair(k): the two strongest surfaces along direction k.
     Returns which direction is length, width and height, both ends of each, which sides were seen from wall to wall, a remark."""
-    ends = [[outer_wall(along, facing, k, way, 0.04 if k == 1 and way > 0 else 0.015) for way in (-1, 1)] for k in range(3)]
+    ends = [[outer_wall(along, facing, k, way, *((1.0, 0.04) if k == 1 and way > 0 else ())) for way in (-1, 1)] for k in range(3)]
     seen = [a.seen and b.seen for a, b in ends]
     limits = [np.percentile(along[:, k], [1, 99]) for k in range(3)]
     if size is None:
