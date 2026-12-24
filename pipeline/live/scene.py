@@ -82,18 +82,50 @@ def without_crumbs(shape: Shape, voxel: float, least: float = 0.07) -> Shape:
     return Shape(*(v[keep] for v in shape))
 
 
-def flatten(shape: Shape, room: Sequence[float], reach: float = 0.10) -> Tuple[Shape, np.ndarray]:
-    """Puts tiles that lie close to a wall, the floor or the ceiling exactly on it. Also returns which plane each is on."""
+def flatten(shape: Shape, room: Sequence[float], reach: float = 0.10, wide: float = 0.03, cell: float = 0.025) -> Tuple[Shape, np.ndarray]:
+    """Tiles close to a wall, the floor or the ceiling become one calm surface. It follows what was measured there: real walls are
+    seldom exactly straight, and a poster that hangs a few centimetres off its place looks double as soon as one walks.
+    wide: over how many metres it is smoothed. Also returns which plane each tile is on."""
+    from scipy.ndimage import gaussian_filter, map_coordinates
     xyz, normal, ua, va = (np.array(v) for v in shape)
     on = np.full(len(xyz), -1)
     for p, (axis, at, side) in enumerate(planes(room)):
         near = (np.abs(xyz[:, axis] - at) < (1.5 * reach if p == 1 else reach)) & (normal[:, axis] * side > 0.75) & (on < 0)
-        xyz[near, axis] = at
-        for v in (ua, va):
-            v[near, axis] = 0
-        normal[near] = np.eye(3)[axis] * side
+        if not near.any():
+            continue
         on[near] = p
+        b, c = [k for k in range(3) if k != axis]
+        q = xyz[near][:, [b, c]] / cell
+        q -= q.min(0) - 3
+        i, dims, off, trust = tuple(np.rint(q).astype(int).T), np.ceil(q.max(0)).astype(int) + 4, xyz[near, axis] - at, 1.0
+        for _ in range(3):                                             # single tiles that stand out count little
+            full, high = np.zeros(dims), np.zeros(dims)
+            np.add.at(full, i, trust)
+            np.add.at(high, i, trust * off)
+            full, high = (gaussian_filter(v, wide / cell, mode="constant") for v in (full, high))
+            high /= np.maximum(full, 1e-9)
+            here = map_coordinates(high, q.T, order=1)
+            trust = 1 / (1 + ((off - here) / 0.02) ** 2)
+        slope = [map_coordinates(v, q.T, order=1) for v in np.gradient(high, cell)]
+        xyz[near, axis] = at + here
+        for v in (ua, va):
+            v[near, axis] = v[near, b] * slope[0] + v[near, c] * slope[1]
+        n = np.zeros((near.sum(), 3))
+        n[:, axis], n[:, b], n[:, c] = side, -side * slope[0], -side * slope[1]
+        normal[near] = n / np.linalg.norm(n, axis=1, keepdims=True)
     return Shape(xyz, normal, ua, va), on
+
+
+def lean(made: Shape, plane: np.ndarray, shape: Shape, on: np.ndarray, room: Sequence[float], reach: float = 0.15) -> None:
+    """Tiles that were added on the planes (plane: which one) join the measured surface next to them, and lie on the plane further away."""
+    from scipy.spatial import cKDTree
+    for p, (axis, at, _) in enumerate(planes(room)):
+        mine, there = np.nonzero(plane == p)[0], on == p
+        if len(mine) and there.any():
+            others = [k for k in range(3) if k != axis]
+            d, j = cKDTree(shape.xyz[there][:, others]).query(made.xyz[mine][:, others], 4, workers=-1)
+            j = np.minimum(j, there.sum() - 1)
+            made.xyz[mine, axis] = at + (shape.xyz[there][j, axis] - at).mean(1) * np.exp(-(d[:, 0] / reach) ** 2)
 
 
 def fill_gaps(shape: Shape, on: np.ndarray, room: Sequence[float], voxel: float) -> Tuple[Shape, np.ndarray]:
@@ -117,6 +149,7 @@ def fill_gaps(shape: Shape, on: np.ndarray, room: Sequence[float], voxel: float)
             n[:, axis], ua[:, b], va[:, c] = side, voxel, voxel
             parts.append(Shape(xyz, n, ua, va))
             tags.append(np.full(len(i), p))
+            lean(parts[-1], tags[-1], shape, on, room)
     return Shape(*(np.concatenate(v) for v in zip(*parts))), np.concatenate(tags)
 
 
@@ -169,9 +202,9 @@ def open_side(free: np.ndarray, solid: np.ndarray) -> np.ndarray:
 
 
 def close_walls(shape: Shape, on: np.ndarray, room: Sequence[float], m: LiveMap, fit: sc.Fit, least: float,
-                state: Tuple[np.ndarray, np.ndarray, np.ndarray], voxel: float) -> Shape:
+                state: Tuple[np.ndarray, np.ndarray, np.ndarray], voxel: float) -> Tuple[Shape, np.ndarray]:
     """Tiles for the parts of walls, floor and ceiling where nothing was measured: large ones, and small ones along the edges of
-    what was measured, so that no gap stays between them."""
+    what was measured, so that no gap stays between them. Also returns which plane each is on."""
     seen, free, solid = state
     reach = open_side(free, solid)
     dims = np.array(free.shape)
@@ -216,10 +249,12 @@ def close_walls(shape: Shape, on: np.ndarray, room: Sequence[float], m: LiveMap,
         k = int(use.sum())
         n, ua, va = np.zeros((k, 3)), np.zeros((k, 3)), np.zeros((k, 3))
         n[:, axis], ua[:, b], va[:, c] = side, sb * large[use], sc_ * large[use]
-        out.append((xyz[use], n, ua, va))
+        out.append((xyz[use], n, ua, va, np.full(k, p)))
     if not out:
-        return Shape(*(np.zeros((0, 3)) for _ in range(4)))
-    return Shape(*(np.concatenate(v) for v in zip(*out)))
+        return Shape(*(np.zeros((0, 3)) for _ in range(4))), np.zeros(0, int)
+    *made, plane = (np.concatenate(v) for v in zip(*out))
+    lean(Shape(*made), plane, shape, on, room)
+    return Shape(*made), plane
 
 
 def drop_specks(shape: Shape, on: np.ndarray, voxel: float, least: int = 60) -> np.ndarray:
@@ -351,7 +386,7 @@ def to_splats(shape: Shape, colour: np.ndarray, limit: float, spread: float = 0.
     wide = part * np.where(part < 1, spread, 0.78)                     # plain tiles reach further over each other, or a faint grid shows
     size = np.stack([lu * wide, lv * wide, np.full(len(i), thin)], 1)
     return dict(xyz=centre, alpha=np.full(len(i), 0.97), f0=f0, rgb=np.clip(rgb / 255.0, 0, 1), size=size,
-                quat=quaternions(np.stack([x, y, z], 2)))
+                quat=quaternions(np.stack([x, y, z], 2)), tile=i)
 
 
 def quaternions(r: np.ndarray) -> np.ndarray:
@@ -463,7 +498,7 @@ def build(session: Session, site: Union[str, Path], name: Optional[str] = None, 
     inside = (np.abs(shape.xyz[:, 0]) < room[0] / 2 + 1.5) & (np.abs(shape.xyz[:, 2]) < room[1] / 2 + 1.5)
     keep &= inside & (shape.xyz[:, 1] > -0.3) & (shape.xyz[:, 1] < room[2] + 0.3)
     shape, on = fill_gaps(Shape(*(v[keep] for v in shape)), on[keep], room, voxel)
-    extra = close_walls(shape, on, room, m, fit, least, room_state(m, fit, shape, room, least), voxel)
+    extra, plane = close_walls(shape, on, room, m, fit, least, room_state(m, fit, shape, room, least), voxel)
     blind = unknown_floor(m, fit, room, least)
     if session.option != "drone" and len(blind):                       # where the person walked there is room to walk
         from scipy.spatial import cKDTree
@@ -497,7 +532,7 @@ def build(session: Session, site: Union[str, Path], name: Optional[str] = None, 
     signs = to_splats(Shape(*(v[unseen] for v in whole)), colour[unseen], limit)
     if keep_state is not None:
         keep_state.update(whole=whole, colour=colour, plain=unseen, made_up=made_up, frames=frames, views=views, gain=gain, room=room,
-                          fit=fit, front=front, shrink=shrink, full=full)
+                          fit=fit, front=front, shrink=shrink, full=full, on=np.r_[on, plane][~unseen])
     lite = splats_in_room(to_splats(whole, colour, 1e9), stretch)
     final = [float(a * b) for a, b in zip(room, stretch[[0, 2, 1]])]
     first = splats_in_room(together(full, signs), stretch)
@@ -534,10 +569,7 @@ def build(session: Session, site: Union[str, Path], name: Optional[str] = None, 
     # better picture
     if polish > 0 and len(frames) >= 12:
         photos = details.Photos([f.read_image() for f in frames], gain, views, real, front, shrink)
-        free = np.ones(len(full["xyz"]), np.float32)
-        for axis, at, _ in planes(room):                               # walls, floor and ceiling stay flat
-            free[np.abs(full["xyz"][:, axis] - at) < 0.006] = 0.15
-        painter = Painter(full, free)
+        painter = Painter(full, np.where(np.r_[on, plane][~unseen][full["tile"]] < 0, 1, 0.15))          # walls stay calm
 
         def depth(i: int) -> Optional[np.ndarray]:
             d = frames[i].read_depth()
