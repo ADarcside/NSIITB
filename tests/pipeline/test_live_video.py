@@ -98,7 +98,7 @@ def test_hdr_film_is_read_as_filmed_and_not_changed(tmp_path):
     bits = "1011" * 9 + "00001001" + "00010010" + "00001001" + "0110"  # the numbers do not start at a whole byte
     sps = bytes(int(bits[i:i + 8], 2) for i in range(0, len(bits), 8))
     path = tmp_path / "IMG_0001.MOV"
-    path.write_bytes(box(b"ftyp", b"qt  ") + box(b"mdat", bytes(999)) + box(b"moov", box(b"colr", b"nclc" + struct.pack(">HHH", 9, 18, 9)) + box(b"hvcC", sps)))
+    path.write_bytes(box(b"ftyp", b"qt  ") + box(b"mdat", bytes(999) + b"\x4e\x01\x93\x01\x12\x80" + bytes(99)) + box(b"moov", box(b"colr", b"nclc" + struct.pack(">HHH", 9, 18, 9)) + box(b"hvcC", sps)))
     before = path.read_bytes()
     how, other = hdr_film.hdr(path)
     assert how == hdr_film.HLG
@@ -109,6 +109,7 @@ def test_hdr_film_is_read_as_filmed_and_not_changed(tmp_path):
     assert struct.unpack(">HHH", read[at:at + 6]) == (1, 1, 9)
     at = before.index(b"hvcC") + 4
     assert numbers(before[at:], 36) == [9, 18, 9] and numbers(read[at:], 36) == [1, 1, 9]
+    assert before.count(b"\x4e\x01\x93\x01\x12\x80") == 1 and read.count(b"\x4e\x01\x93\x01\x01\x80") == 1
     assert len(read) == len(before) and path.read_bytes() == before
     assert hdr_film.hdr(film(tmp_path / "film.mp4", way(3))) == (0, {})
 

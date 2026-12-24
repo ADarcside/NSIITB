@@ -15,10 +15,12 @@ from pathlib import Path
 from typing import Any, Dict, Iterator, Tuple, Union
 
 import cv2
+import numba as nb
 import numpy as np
 
 HLG, PQ = 18, 16                          # two ways to write down HDR brightness, numbers as in the film (ITU-T H.273)
 WHITE, TOP = 203.0, 1000.0                # candela per square metre: a white wall, and the brightest light that still differs from white
+AGAIN = b"\x4e\x01\x93\x01%c\x80"         # some encoders say it once more in front of the pictures: "the brightness is really written so"
 STEPS = 4095                              # size of the tables
 KNEE = 0.5                                # from this share of a white wall upwards the brightness is squeezed
 # colours of HDR films to those of normal screens; blue, green, red
@@ -33,8 +35,14 @@ class _AsFilmed(io.BufferedIOBase):
         self.file, self.other = open(film, "rb"), other
 
     def read(self, size: Any = -1) -> bytes:
-        at = self.file.tell()
-        data = self.file.read(-1 if size is None else size)
+        at, more = self.file.tell(), len(AGAIN)
+        before = min(at, more)
+        self.file.seek(at - before)
+        data = self.file.read(-1 if size is None or size < 0 else before + size + more)
+        for how in (HLG, PQ):
+            data = data.replace(AGAIN % how, AGAIN % 1)
+        data = data[before:] if size is None or size < 0 else data[before:before + size]
+        self.file.seek(at + len(data))
         hit = [p for p in self.other if at <= p < at + len(data)]
         if hit:
             changed = bytearray(data)
@@ -141,14 +149,24 @@ def _tables(how: int) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
     return (light / WHITE).astype(np.float32), left.astype(np.float32), np.round(255 * pixel.clip(0, 1)).astype(np.uint8)
 
 
+@nb.njit(cache=True, fastmath=True, nogil=True)
+def _turn(img, light, left, pixel, m, top, out):
+    step, none = np.float32((len(pixel) - 1) / np.sqrt(top)), np.float32(0)
+    c = np.empty(3, np.float32)
+    for y in range(img.shape[0]):
+        for x in range(img.shape[1]):
+            b, g, r = light[img[y, x, 0]], light[img[y, x, 1]], light[img[y, x, 2]]
+            for i in range(3):
+                c[i] = min(top, max(none, m[i, 0] * b + m[i, 1] * g + m[i, 2] * r))
+            s = left[int(np.sqrt(max(c[0], c[1], c[2])) * step)]       # all three alike, so a bright yellow stays yellow
+            for i in range(3):
+                out[y, x, i] = pixel[int(np.sqrt(c[i] * s) * step)]
+
+
 def normal(img: np.ndarray, how: int) -> np.ndarray:
     """A picture from open_film in the colours of a normal screen (blue, green, red)."""
     if not how:
         return img
-    light, left, pixel = _tables(how)
-    step = STEPS / np.sqrt(TOP / WHITE)
-    x = cv2.transform(cv2.LUT(img, light), TO_NORMAL)
-    np.clip(x, 0, TOP / WHITE, out=x)
-    most = cv2.max(cv2.max(x[..., 0], x[..., 1]), x[..., 2])
-    x *= left[(cv2.sqrt(most) * step).astype(np.uint16)][..., None]    # all three alike, so a bright yellow stays yellow
-    return pixel[(cv2.sqrt(x) * step).astype(np.uint16)]
+    out = np.empty_like(img)
+    _turn(img, *_tables(how), TO_NORMAL, np.float32(TOP / WHITE), out)
+    return out
