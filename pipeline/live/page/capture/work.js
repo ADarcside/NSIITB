@@ -111,7 +111,7 @@ async function picture(m) {
   if (!m.save) return;
   const light = photo ? brightness(photo) : null;
   const [jpg, png] = await Promise.all([photo ? photoFile(photo) : null, d ? png16(d.z, d.w, d.h) : null]);
-  postMessage({ type: 'picture', light, jpg, png, line: { i: m.i, t: m.t, part: m.part, pose: m.pose ? Array.from(m.pose) : null, k, kd: d ? d.k : null } });
+  postMessage({ type: 'picture', light, jpg, png, line: { i: m.i, t: m.t, part: m.part, pose: m.pose ? Array.from(m.pose) : null, k, kd: d ? d.k : null, move: m.move || null } });
 }
 
 onmessage = ({ data: m }) => {

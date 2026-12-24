@@ -7,6 +7,8 @@ Namma Space: the capture folder. Phone, drone and old video all write the same t
                     {"i", "t" (s), "part", "pose" (16 numbers, camera to world, column by column; null if the
                      camera did not know where it was),
                      "k" and "kd" ([fx, fy, cx, cy, w, h] of the photo and of the depth picture),
+                     "move" (optional: how the camera turned, radians per second, and moved, metres per second, just then, along
+                     its own axes: x right, y down, z ahead),
                      "image" and "depth" (file names, either may be null)}
     frames/*.jpg    photos, upright
     depth/*.png     16 bit, millimetres along the camera axis, 0 = unknown, same view as the photo
@@ -61,6 +63,7 @@ class Frame(NamedTuple):
     depth: Optional[Path]
     stretch: Optional[np.ndarray] = None  # smooth correction of the depth picture, see pipeline/live/align.py
     bend: float = 0.0                     # how much the lens bends straight lines, see unbend
+    move: Optional[np.ndarray] = None     # turn and way per second at that moment, if the phone said so
 
     def read_depth(self) -> Optional[np.ndarray]:
         """Metres, 0 = unknown."""
@@ -140,7 +143,7 @@ class Writer:
 
     def add(self, t: float, pose: Optional[np.ndarray], image: Union[bytes, np.ndarray, None] = None, k: Optional[Sequence[float]] = None,
             depth: Union[bytes, np.ndarray, None] = None, kd: Optional[Sequence[float]] = None, part: int = 0,
-            i: Optional[int] = None) -> int:
+            i: Optional[int] = None, move: Optional[Sequence[float]] = None) -> int:
         """image: JPEG bytes or an RGB array; depth: PNG bytes or metres. i: the sender's own number of the picture; the same
         number again (sent twice over a bad connection) changes nothing."""
         if image is not None and not isinstance(image, bytes):
@@ -163,6 +166,8 @@ class Writer:
         line = dict(i=i, t=round(float(t), 3), part=int(part),
                     pose=None if pose is None else [round(float(v), 6) for v in np.asarray(pose).T.ravel()],
                     k=_short(k), kd=_short(kd), image=img, depth=dep)
+        if move is not None:
+            line["move"] = [round(float(v), 4) for v in move]
         with self._lock:
             self._lines.write(json.dumps(line) + "\n")
             self._lines.flush()
@@ -219,7 +224,10 @@ class Session:
             (image, k), (depth, kd) = files["image"], files["depth"]
             if image is None and depth is None:
                 return None
-            return Frame(int(v["i"]), float(v["t"]), int(v.get("part", 0)), pose, k, kd, image, depth, None, float(self.info.get("bend") or 0))
+            move = np.array(v["move"], float) if v.get("move") is not None else None
+            if move is not None and (move.shape != (6,) or not np.isfinite(move).all()):
+                move = None
+            return Frame(int(v["i"]), float(v["t"]), int(v.get("part", 0)), pose, k, kd, image, depth, None, float(self.info.get("bend") or 0), move)
         except (ValueError, KeyError, TypeError):
             return None
 

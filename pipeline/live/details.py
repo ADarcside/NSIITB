@@ -10,20 +10,22 @@ differ, or that carry fine structure, are collected in 3D, joined into groups an
     thing   small and solid: bottles, books, shoes, a fan
     edge    where larger surfaces meet or end
 
-The second round works only on the parts of the photos that show such a group, at full size instead of half, and there on the two
-thirds that still look worst. New splats are added where the photos show something that the model lacks.
+Then every place learns at full photo size, but only from its best few photos: close, head-on, sharp and hardly smeared by the
+moving hand. How long the photos were exposed, and so how much they are smeared, is found by trying (exposed). Halfway, splats that
+are too coarse for what the photos show in their place are cut finer. New splats are added where the model leaves a hole.
 """
 
 from __future__ import annotations
 
 import time
-from typing import Callable, Dict, List, NamedTuple, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, List, NamedTuple, Optional, Sequence, Tuple
 
 import cv2
 import numba as nb
 import numpy as np
 
-from pipeline.live.polish import Painter, rates
+from pipeline.live import paint
+from pipeline.live.polish import T, Painter, rates
 
 CELL = 0.08
 KINDS = ("print", "bar", "thing", "edge")
@@ -40,14 +42,22 @@ class Group(NamedTuple):
 
 
 class Photos:
-    """Photos with evened-out brightness, full size and half size, 0 to 1."""
+    """Photos with evened-out brightness, full size and half size, 0 to 1, how the moving hand smeared them, and where each of them
+    is worth learning from. part: 1 for full size, 0.5 for half."""
 
-    def __init__(self, images: Sequence[np.ndarray], gain: np.ndarray, w2c: np.ndarray, k: np.ndarray, sharp: np.ndarray) -> None:
-        self.w2c, self.k, self.sharp = w2c, k, sharp
-        self.half_k = k * 0.5
+    def __init__(self, images: Sequence[np.ndarray], gain: np.ndarray, views: paint.Views, surface: Optional[Any] = None,
+                 front: Optional[np.ndarray] = None, shrink: float = 1.0) -> None:
+        """surface: tiles with xyz, normal and ua; front: how far away the surface is, in a copy of every photo that is shrink times
+        smaller."""
+        self.views, self.w2c, self.k, self.sharp = views, views.w2c.copy(), views.k, views.sharp
+        self.half_k = views.k * 0.5
         self.full = [np.asarray(i) for i in images]                    # bytes, to save memory
         self.gain = gain.astype(np.float32) / 255
         self.half = [cv2.resize(i, (int(q[4]), int(q[5])), interpolation=cv2.INTER_AREA) for i, q in zip(self.full, self.half_k)]
+        self.surface, self.front, self.shrink = surface, front, shrink
+        self.exposure = 0.0                                            # seconds
+        self.good: Dict[float, List[np.ndarray]] = {}
+        self.best: Dict[float, List[np.ndarray]] = {}
 
     def __len__(self) -> int:
         return len(self.full)
@@ -55,10 +65,49 @@ class Photos:
     def small(self, i: int) -> np.ndarray:
         return self.half[i].astype(np.float32) * self.gain[i]
 
-    def cutout(self, i: int, x0: int, y0: int, x1: int, y1: int) -> Tuple[np.ndarray, np.ndarray]:
-        k = self.k[i].copy()
-        k[2:] = k[2] - x0, k[3] - y0, x1 - x0, y1 - y0
-        return self.full[i][y0:y1, x0:x1].astype(np.float32) * self.gain[i], k
+    def at(self, i: int, part: float) -> Tuple[np.ndarray, np.ndarray]:
+        """The photo at this size, and its camera."""
+        return (self.small(i), self.half_k[i]) if part < 1 else (self.full[i].astype(np.float32) * self.gain[i], self.k[i])
+
+    def tiles(self, i: int, part: float) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
+        """For the middle of every screen tile: direction (right and down for every metre ahead), and how far away the surface is."""
+        k = self.k[i] * part
+        x, y = np.meshgrid((np.arange(0, k[4], T) + T / 2 - k[2]) / k[0], (np.arange(0, k[5], T) + T / 2 - k[3]) / k[1])
+        if self.front is None:
+            return x, y, np.full(x.shape, 2.0)
+        h, w = self.front.shape[1:]
+        return x, y, self.front[i][np.clip(((y * k[1] + k[3]) / part / self.shrink).astype(int), 0, h - 1),
+                                   np.clip(((x * k[0] + k[2]) / part / self.shrink).astype(int), 0, w - 1)].clip(0.3, 8)
+
+    def pace(self, use: Sequence[int]) -> np.ndarray:
+        """How many pixels per second the middle of each photo moved."""
+        far = [float(np.median(self.tiles(i, 1.0)[2])) for i in use]
+        return np.array([np.hypot(*paint.smear.py_func(self.views.move[i], 0.0, 0.0, d, *self.k[i][:2])) for i, d in zip(use, far)])
+
+    def smear(self, i: int, part: float = 1.0, exposure: Optional[float] = None) -> Optional[np.ndarray]:
+        """How far every screen tile moved while the photo was taken: x and y in pixels. None if nobody can see it."""
+        time_ = self.exposure if exposure is None else exposure
+        if not time_:
+            return None
+        k = self.k[i] * part
+        move = np.stack(paint.smear.py_func(self.views.move[i] * time_, *self.tiles(i, part), k[0], k[1]), -1).reshape(-1, 2)
+        return move.astype(np.float32) if np.hypot(*move.T).max() > 0.7 else None
+
+    def choose(self, many: int, few: int = 3, least: float = 0.34) -> None:
+        """Which screen tiles of a photo to learn from. good: where it is among the best many photos for at least this share of the
+        surface, best: among the best few. A place that only smeared photos show learns from these."""
+        if self.surface is None:
+            self.good = {q: [np.ones(-int(-k[4] * q // T) * -int(-k[5] * q // T), bool) for k in self.k] for q in (0.5, 1.0)}
+            self.best = self.good
+            return
+        s, v = self.surface, self.views
+        pick, _ = paint.choose(s.xyz, s.normal, self.w2c, v.k, v.sharp, v.move * self.exposure, self.front, self.shrink, many)
+        half = 0.5 * float(np.median(np.linalg.norm(s.ua, axis=1)))
+        for to, number in ((self.good, many), (self.best, few)):
+            first = np.ascontiguousarray(pick[:, :number])
+            for q in (0.5, 1.0):
+                share = paint.where_best(s.xyz, s.normal, half, self.w2c, v.k, self.front, self.shrink, first, q, T)
+                to[q] = [m[:-int(-k[4] * q // T) * -int(-k[5] * q // T)] >= least for m, k in zip(share, self.k)]
 
 
 def contrast(photo: np.ndarray) -> np.ndarray:
@@ -74,7 +123,8 @@ def find(p: Painter, photos: Photos, use: Sequence[int], most: int = 60) -> List
     total = np.zeros((n, 3))
     for i in use:
         im = photos.small(i)
-        order, s = p.measure(np.dstack([im, contrast(im)]), photos.w2c[i], photos.half_k[i])
+        off = np.abs(p.seen_as(photos.w2c[i], photos.half_k[i], photos.smear(i, 0.5))[..., :3] - im).mean(2)
+        order, s = p.measure(np.dstack([off, contrast(im)]), photos.w2c[i], photos.half_k[i])
         total[order] += s
     show = total[:, 2] > 0.5
     p.busy[:] = np.where(show, total[:, 1] / np.maximum(total[:, 2], 1e-9), 1)
@@ -211,60 +261,178 @@ def _share(colour, j, w, near):
     return out
 
 
+def per_tile(v: np.ndarray) -> np.ndarray:
+    """Sum over every screen tile."""
+    h, w = v.shape
+    ny, nx = -(-h // T), -(-w // T)
+    return np.pad(v, ((0, ny * T - h), (0, nx * T - w))).reshape(ny, T, nx, T).sum((1, 3))
+
+
+GREY = np.array([0.299, 0.587, 0.114], np.float32)
+
+
+def exposed(p: Painter, photos: Photos, use: Sequence[int], log: Log = lambda text: None) -> float:
+    """How long the photos were exposed (seconds), 0 if they are not smeared: photos taken while the camera turned fast are compared
+    with drawings that are smeared more and more. What fits best is the time. The model should have learnt from photos of quiet moments
+    only. It is still soft; how much, these photos tell, and the others are made as soft before they are compared. Any blur helps a
+    little where the model is not exact, so the smear along the motion must fit clearly better than the same smear across it."""
+    order = np.asarray(use)[np.argsort(photos.pace(use))]
+    n = len(order)
+    softer, times = np.array([0, 0.5, 0.7, 0.9, 1.2, 1.5, 1.9, 2.4]), np.r_[0, 2.0 ** np.arange(-9, -3.4, 0.25)]
+
+    def compare(some: np.ndarray, blur: Sequence[float], tries: Sequence[float], across: bool = False) -> np.ndarray:
+        wrong = np.zeros((len(blur), len(tries)))
+        for i in np.unique(some):
+            im, k = photos.at(i, 0.5)
+            drawn = p.seen_as(photos.w2c[i], k)
+            busy = per_tile(contrast(drawn[..., :3]))
+            there = busy >= max(0.15 * T * T, np.quantile(busy, 0.6))
+            if there.sum() < 20:
+                continue
+            where = np.repeat(np.repeat(there, T, 0), T, 1)[:im.shape[0], :im.shape[1]]
+            soft = [cv2.GaussianBlur(im, (0, 0), b) if b else im for b in blur]
+            level = im[where].mean(0) / np.maximum(drawn[where][:, :3].mean(0), 1e-3)
+            for j, t in enumerate(tries):
+                move = photos.smear(i, 0.5, t)
+                if across and move is not None:
+                    move = np.ascontiguousarray(move[:, ::-1] * np.float32([-1, 1]))
+                seen = p.smeared(drawn, move, there.ravel())[where][:, :3] * level
+                for b in range(len(blur)):
+                    wrong[b, j] += np.abs(seen - soft[b][where]).mean()
+        return wrong
+
+    blur = softer[np.argmin(compare(order[:max(4, n // 16)][:14], softer, [0]))]
+    some = order[np.linspace(0.55 * n, 0.95 * n - 1, 20).astype(int)]
+    wrong = compare(some, [blur], times)[0]
+    j = int(np.argmin(wrong))
+    if j == 0 or wrong[j] > 0.985 * wrong[0] or wrong[j] > 0.99 * compare(some, [blur], times[j:j + 1], True)[0, 0]:
+        return 0.0
+    time_ = float(times[j])
+    if 1 < j < len(times) - 1:                                         # between the steps
+        a, b, c = wrong[j - 1:j + 2]
+        time_ *= 2.0 ** (0.125 * (a - c) / max(a + c - 2 * b, 1e-9))
+    log(f"the photos were exposed for 1/{1 / time_:.0f} s, that smears half of them by more than {time_ * np.median(photos.pace(use)):.0f} pixels")
+    return time_
+
+
+def aim(p: Painter, photos: Photos, use: Sequence[int], rounds: int = 2, part: float = 0.5) -> float:
+    """Turns and moves every camera a little, until the drawing lies exactly on its photo (least squares on the differences).
+    Returns how many pixels the middle of a photo moved, in the median."""
+    from scipy.spatial.transform import Rotation
+    hold = np.diag(13 / np.array([0.004] * 3 + [0.01] * 3) ** 2)       # rather not more than 0.2 degrees and 1 cm
+    way = []
+    for i in use:
+        im, k = photos.at(i, part)
+        one = np.stack([np.stack(paint.smear.py_func(e, *photos.tiles(i, part), k[0], k[1])) for e in np.eye(6)])      # (6, 2, rows, columns)
+        so_far, smear = np.zeros(6), photos.smear(i, part)
+        for _ in range(rounds):
+            seen = p.seen_as(photos.w2c[i], k, smear)
+            grey = seen[..., :3] @ GREY
+            off = grey - im @ GREY
+            gx, gy = cv2.Sobel(grey, cv2.CV_32F, 1, 0, scale=0.125), cv2.Sobel(grey, cv2.CV_32F, 0, 1, scale=0.125)
+            trust = 1 / np.sqrt(off * off + 0.03 ** 2)
+            xx, xy, yy, xo, yo = (per_tile(trust * v) for v in (gx * gx, gx * gy, gy * gy, gx * off, gy * off))
+            u, v = one[:, 0], one[:, 1]
+            left = np.tensordot(u * xx + v * xy, u, ((1, 2), (1, 2))) + np.tensordot(u * xy + v * yy, v, ((1, 2), (1, 2)))
+            m = np.linalg.solve(left + hold, (u * xo + v * yo).sum((1, 2)) - hold @ so_far)
+            so_far += m
+            r, t = photos.w2c[i][:, :3], photos.w2c[i][:, 3]
+            turn = Rotation.from_rotvec(-m[:3]).as_matrix()
+            photos.w2c[i] = np.c_[turn @ r, turn @ (t - m[3:])]
+        way.append(np.hypot(*(one[:, :, one.shape[2] // 2, one.shape[3] // 2].T @ so_far)) / part)
+    return float(np.median(way)) if way else 0.0
+
+
+def cut(p: Painter, photos: Photos, use: Sequence[int], most: int, coarse: float = 0.9, plain: float = 0.4) -> int:
+    """Splats that are coarser than a pixel of the best photo are cut in halves, those with the largest difference to the photos
+    first, until there are most splats. Plain places are left alone."""
+    n = len(p.xyz)
+    wrong, pixel = np.zeros(n), np.full(n, np.inf)
+    for i in use:
+        good = photos.best[1.0][i]
+        if not good.any():
+            continue
+        im, k = photos.at(i, 1.0)
+        seen = p.seen_as(photos.w2c[i], k, photos.smear(i), good)
+        off = np.abs(seen[..., :3] - im).mean(2) * (seen[..., 3] > 0.5)
+        order, s = p.measure(np.dstack([off, off]), photos.w2c[i], k, good)
+        wrong[order] += s[:, 0]
+        shows = s[:, 2] > 0.3
+        d = p.xyz[order[shows]] @ photos.w2c[i][2, :3] + photos.w2c[i][2, 3]
+        pixel[order[shows]] = np.minimum(pixel[order[shows]], d / k[0])
+    for _ in range(6):
+        can = (np.exp(p.logs.max(1)) > coarse * pixel) & (p.busy >= plain) & (p.op > 0.2) & (p.free >= 0)
+        m = min(most - len(p.xyz), int(can.sum()), n // 4)
+        if m < 100:
+            break
+        rows = np.argpartition(np.where(can, -wrong, 1), m - 1)[:m]
+        rest = np.ones(len(wrong), bool)
+        rest[rows] = False
+        p.halve(rows)
+        wrong = np.concatenate([wrong[rest], np.tile(wrong[rows] / 2, 2)])
+        pixel = np.concatenate([pixel[rest], np.tile(pixel[rows], 2)])
+    return len(p.xyz) - n
+
+
 def improve(p: Painter, photos: Photos, depth: Callable[[int], Optional[np.ndarray]] = lambda i: None, rounds: float = 6,
-            seconds: float = 600, hold: Sequence[int] = (), log: Log = lambda text: None, seed: int = 0) -> List[Group]:
-    """The whole way: the room first, on photos of half size; then only the screen tiles that show details, at full size.
-    rounds: how often the first part goes through all photos. seconds: stop in time, whatever is reached."""
+            seconds: float = 600, hold: Sequence[int] = (), log: Log = lambda text: None, seed: int = 0, most: int = 1_800_000) -> List[Group]:
+    """The whole way: the room first, on photos of half size; then every place at full size from its best photos.
+    rounds: how often to go through all photos. seconds: stop in time, whatever is reached. most: splats at the end."""
     rng, t0 = np.random.default_rng(seed), time.time()
-    good = np.setdiff1d(np.nonzero(photos.sharp >= np.percentile(photos.sharp, 12))[0], np.asarray(hold, int))
+    use = np.setdiff1d(np.arange(len(photos)), np.asarray(hold, int))
     bag: List[int] = []
+    last: Dict[Tuple[float, int], np.ndarray] = {}
 
-    def pick() -> int:
-        if not bag:
-            bag.extend(int(i) for i in rng.permutation(good))
-        return bag.pop()
-
-    def room(steps: int, r: Tuple[float, float], move: Tuple[float, float], until: float) -> int:
-        """Whole photos; step sizes fall from the first to the second value."""
-        for n in range(steps):
-            q = max(n / steps, (time.time() - t0) / (until * seconds))
+    def learn(steps: float, part: float, rate: Tuple[float, float], move: Tuple[float, float], until: float, wide: float = 1.0) -> int:
+        """One photo after the other, only its screen tiles that are worth it: with chance wide all good ones, else only the best, and
+        none that already fits. Step sizes fall from the first to the second value. until: share of the time after which this is over."""
+        start = time.time() - t0
+        for n in range(int(steps)):
+            q = max(n / steps, (time.time() - t0 - start) / max(until * seconds - start, 1e-3))
             if q >= 1:
                 return n
-            i = pick()
-            p.step(photos.small(i), photos.w2c[i], photos.half_k[i], rates(move[0] * (move[1] / move[0]) ** q, r[0] * (r[1] / r[0]) ** q), name=i)
-        return steps
-
-    steps = int(np.clip(rounds * len(good), 300, 2200))
-    n = room(steps // 8, (1.6, 1.5), (1.0, 0.8), 0.1)
-    new = missing(p, photos, depth, good[::max(1, len(good) // 40)])
-    n += room(steps - steps // 8, (1.5, 0.5), (0.8, 0.1), 0.65)
-    p.drop((p.op < 0.05) & (p.free >= 0))
-    log(f"whole room: {n} steps, {new:,} splats added in holes")
-
-    groups = find(p, photos, good[::max(1, len(good) // 45)])
-    if groups:
-        last: Dict[int, np.ndarray] = {}
-        m, want = 0, steps // 3
-        for m in range(want):
-            q = max(m / want, ((time.time() - t0) / seconds - 0.65) / 0.27)
-            if q >= 1:
-                break
-            i = pick()
-            k = photos.k[i]
-            w, h = int(k[4]), int(k[5])
-            if i not in last:
-                last[i] = p.where(p.tag > 0, photos.w2c[i], k)
-            shows = last[i] > 0
-            if not shows.any():
+            if not bag:
+                bag.extend(int(i) for i in rng.permutation(some))
+            i = bag.pop()
+            good = photos.good[part][i]
+            active, before = good if rng.random() < wide else photos.best[part][i], last.get((part, i))
+            if before is not None:
+                active = active & (before > 0.0225)                    # 0.02 is no difference at all
+            if not active.any():
                 continue
-            active = shows & (last[i] >= np.quantile(last[i][shows], 0.35))                    # the two thirds that look worst
-            loss = p.step(photos.cutout(i, 0, 0, w, h)[0], photos.w2c[i], k, rates(0.3 * 0.3 ** q, 0.8 * 0.4 ** q), sharpness=1.0,
-                          name=-1 - i, active=active)
-            last[i] = np.where(active, np.maximum(loss, 1e-6), last[i])
-        kinds = {k: sum(g.kind == k for g in groups) for k in KINDS}
-        log(f"details: {len(groups)} groups (" + ", ".join(f"{v} {k}s" for k, v in kinds.items() if v)
-            + f"), {m + 1} steps on them")
-    room(steps // 15, (0.25, 0.2), (0.05, 0.05), 1.0)                    # settle everything together
+            im, k = photos.at(i, part)
+            loss = p.step(im, photos.w2c[i], k, rates(move[0] * (move[1] / move[0]) ** q, rate[0] * (rate[1] / rate[0]) ** q),
+                          sharpness=part, name=(part, i), active=active, among=good, smear=photos.smear(i, part))
+            last[part, i] = np.where(active, loss, 1 if before is None else before)
+        return int(steps)
+
+    n, some = len(use), use
+    clock = lambda: f"{time.time() - t0:.0f} s"
+    photos.choose(12, 5)
+    pace = photos.pace(use)
+    some = use[pace <= max(np.quantile(pace, 0.15), min(np.quantile(pace, 0.3), 3 / paint.EXPOSURE))]        # quiet moments
+    done = learn(max(80, 0.1 * rounds * n), 0.5, (1.6, 1.3), (1.0, 0.8), 0.05)
+    photos.exposure = exposed(p, photos, use, log)
+    photos.choose(12, 5)
+    some = use
+    bag.clear()
+    done += learn(0.3 * rounds * n, 0.5, (1.6, 1.2), (1.0, 0.7), 0.12)
+    new = missing(p, photos, depth, use[::max(1, len(use) // 40)])
+    moved = aim(p, photos, use)
+    done += learn(0.6 * rounds * n, 0.5, (1.4, 0.7), (0.7, 0.3), 0.33, 0.6)
+    p.drop((p.op < 0.05) & (p.free >= 0))
+    log(f"whole room: {done} steps, {new:,} splats added in holes, cameras put right by {moved:.1f} pixels, {clock()}")
+
+    groups = find(p, photos, use[::max(1, len(use) // 45)])
+    moved = aim(p, photos, use, 1)
+    photos.choose(7, 3)
+    done = learn(1.5 * rounds * n, 1.0, (1.0, 0.7), (0.3, 0.15), 0.6, 0.25)
+    before = clock()
+    finer = cut(p, photos, use[::2], most)
+    log(f"{done} steps at full size, cameras put right by {moved:.1f} pixels, {before}; {finer:,} splats more, {clock()}")
+    done = learn(3.0 * rounds * n, 1.0, (1.0, 0.25), (0.25, 0.05), 0.95, 0.25)
+    kinds = {k: sum(g.kind == k for g in groups) for k in KINDS}
+    log(f"details: {len(groups)} groups (" + ", ".join(f"{v} {k}s" for k, v in kinds.items() if v) + f"), {done} steps, {clock()}")
     p.drop((p.op < 0.05) & (p.free >= 0))
     calm(p)
     return groups

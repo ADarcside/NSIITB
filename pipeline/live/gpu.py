@@ -26,10 +26,20 @@ import cv2
 import numpy as np
 
 from pipeline import scan as sc
-from pipeline.live import scene
+from pipeline.live import details, paint, scene
 from pipeline.live.session import CaptureError, Session
 
 Log = Callable[[str], None]
+
+
+def worth_it(state: Dict[str, Any], many: int = 7, least: float = 0.04) -> List[int]:
+    """Splatfacto cannot undo the smear of a moving hand, it would learn it. So only photos that are among the best many for some part
+    of the room. A place that only smeared photos show keeps them."""
+    views, real = state["views"], scene.Shape(*(v[~state["plain"]] for v in state["whole"]))
+    photos = details.Photos([np.zeros((int(k[5]), int(k[4]), 3), np.uint8) for k in views.k], state["gain"], views, real, state["front"], state["shrink"])
+    photos.exposure = paint.EXPOSURE
+    photos.choose(many)
+    return [i for i, good in enumerate(photos.good[1.0]) if good.mean() >= least]
 
 
 def write_data(folder: Path, state: Dict[str, Any]) -> Path:
@@ -37,8 +47,8 @@ def write_data(folder: Path, state: Dict[str, Any]) -> Path:
     shutil.rmtree(folder, ignore_errors=True)
     (folder / "images").mkdir(parents=True)
     views, frames = state["views"], []
-    for i, f in enumerate(state["frames"]):
-        img = f.read_image()                                           # already straight: the bend of the lens is taken out
+    for i in worth_it(state):
+        img = state["frames"][i].read_image()                          # already straight: the bend of the lens is taken out
         name = f"images/{i + 1:06d}.jpg"
         cv2.imencode(".jpg", cv2.cvtColor(img, cv2.COLOR_RGB2BGR), [cv2.IMWRITE_JPEG_QUALITY, 97])[1].tofile(str(folder / name))
         m = np.eye(4)
@@ -111,7 +121,7 @@ def finish(session: Session, site: Path, work: Path, steps: int = 15000, pack: b
     if pack:
         log(f"Training data: {data}\n" + "\n".join(" ".join(c) for c in todo))
         return out
-    log(f"training on {len(state['frames'])} photos, {steps} steps")
+    log(f"training on {len(list((data / 'images').iterdir()))} photos, {steps} steps")
     for c in todo:
         run(c, work / f"{c[0]}.log")
     ply = next(iter(sorted((work / "runs" / "export").glob("*.ply"))), None)

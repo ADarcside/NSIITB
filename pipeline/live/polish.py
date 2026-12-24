@@ -4,6 +4,9 @@ step by step, until both look the same: colour, opacity, position, size and dire
 Kerbl et al. 2023). Usually this needs a graphics card. Here the start is already close, because surface, camera positions
 and colours are known, so a few hundred steps on a normal processor are enough.
 
+A hand that films turns, and that smears the photos. If the smear of a photo is known, the drawing is smeared in the same way
+before the two are compared. So the splats learn what the room looks like, not what the smear looks like.
+
 Splats that no photo shows (the NOT SEEN tiles) are not touched.
 """
 
@@ -122,7 +125,8 @@ def _bins(order, p, w, h, active):
 @nb.njit(cache=True, fastmath=True, error_model="numpy")
 def _tile(x0, y0, x1, y1, entry, splat, p, op, rgb, photo, out, grad, alpha, w, mode, sharpness):
     """Draws one screen tile. mode 0: picture into out; 1: each splat's share in the difference to the photo;
-    2: for each splat the mean difference and the mean fourth channel of photo (its local contrast) where it shows.
+    2: for each splat the mean of the first two channels of photo where it shows; 3: as 1, but photo already holds the
+    derivative of the difference by the drawn colours; 4: as 0, but the fourth channel says that the tile was drawn.
 
     w holds ten small pictures of this tile one after the other, N numbers each: what still shines through, the colour (3), its
     difference to the photo (3), the difference weighted with the colours behind, and the pixel positions x and y. Each splat
@@ -171,44 +175,42 @@ def _tile(x0, y0, x1, y1, entry, splat, p, op, rgb, photo, out, grad, alpha, w, 
                 last = q + 1
                 break
     loss = 0.0
-    if mode == 0:
+    if mode == 0 or mode == 4:
         for y in range(ht):
             for x in range(wd):
                 j = y * T + x
                 out[y0 + y, x0 + x, 0], out[y0 + y, x0 + x, 1], out[y0 + y, x0 + x, 2] = w[j + N], w[j + 2 * N], w[j + 3 * N]
-                out[y0 + y, x0 + x, 3] = 1 - w[j]
+                out[y0 + y, x0 + x, 3] = F(1) if mode == 4 else 1 - w[j]
         return loss
     d = np.zeros(N, F)
     for ch in range(3):
         gg = w[(4 + ch) * N:(5 + ch) * N]
+        if mode > 1:
+            for y in range(ht):
+                for x in range(wd):
+                    gg[y * T + x] = photo[y0 + y, x0 + x, ch] if mode == 3 or ch < 2 else F(1)
+            continue
         for y in range(ht):
             for x in range(wd):
                 j = y * T + x
                 d[j] = w[j + (1 + ch) * N] - photo[y0 + y, x0 + x, ch]
                 s = np.sqrt(d[j] * d[j] + F(4e-4))                       # soft absolute difference
                 loss += s
-                gg[j] += s if mode == 2 else d[j] / s
-        if mode == 1:                                                  # also the difference between neighbours: edges and texture
-            for y in range(ht):
-                for x in range(wd - 1):
-                    j = y * T + x
-                    f = d[j + 1] - d[j]
-                    f = sharpness * f / np.sqrt(f * f + F(4e-4))
-                    gg[j + 1] += f
-                    gg[j] -= f
-            for y in range(ht - 1):
-                for x in range(wd):
-                    j = y * T + x
-                    f = d[j + T] - d[j]
-                    f = sharpness * f / np.sqrt(f * f + F(4e-4))
-                    gg[j + T] += f
-                    gg[j] -= f
-    if mode == 2:
-        for y in range(ht):
+                gg[j] += d[j] / s
+        for y in range(ht):                                            # also the difference between neighbours: edges and texture
+            for x in range(wd - 1):
+                j = y * T + x
+                f = d[j + 1] - d[j]
+                f = sharpness * f / np.sqrt(f * f + F(4e-4))
+                gg[j + 1] += f
+                gg[j] -= f
+        for y in range(ht - 1):
             for x in range(wd):
                 j = y * T + x
-                w[j + 4 * N] = (w[j + 4 * N] + w[j + 5 * N] + w[j + 6 * N]) / 3
-                w[j + 5 * N], w[j + 6 * N] = photo[y0 + y, x0 + x, 3], 1
+                f = d[j + T] - d[j]
+                f = sharpness * f / np.sqrt(f * f + F(4e-4))
+                gg[j + T] += f
+                gg[j] -= f
     for q in range(last - 1, -1, -1):
         i = splat[q]
         u, v = p[i, 0] - x0 - F(0.5), p[i, 1] - y0 - F(0.5)
@@ -258,6 +260,96 @@ def _draw(w, h, start, entry, splat, p, op, rgb, photo, out, grad, mode, sharpne
 
 
 @nb.njit(parallel=True, cache=True, fastmath=True, error_model="numpy")
+def _along(img, move, active, out):
+    """Smear: every pixel of the tiles that are worked on becomes the mean of img along its line of motion. move: x and y in
+    pixels for every screen tile. Beyond the drawn tiles img is 0. The same again leads differences back to where they came from."""
+    h, w = img.shape[0], img.shape[1]
+    nx, far = (w + T - 1) // T, 40
+    a, b = img.reshape(-1), out.reshape(-1)
+    for c in nb.prange(len(active)):
+        if not active[c]:
+            continue
+        x0, y0 = c % nx * T, c // nx * T
+        x1, y1 = min(w, x0 + T), min(h, y0 + T)
+        out[y0:y1, x0:x1] = 0
+        vx, vy = min(F(2 * far - 4), max(F(4 - 2 * far), move[c, 0])), min(F(2 * far - 4), max(F(4 - 2 * far), move[c, 1]))
+        q = vx * vx + vy * vy                                          # reading between pixels blurs a little already: that much less
+        q = np.sqrt(max(F(0), F(1) - F(2) / q)) if q > 0 else F(0)
+        vx, vy = q * vx, q * vy
+        n = 2 * int(np.ceil(max(abs(vx), abs(vy)))) + 1
+        rx, ry = int(abs(vx) / 2) + 2, int(abs(vy) / 2) + 2
+        part = np.zeros((2 * ry + 1, 2 * rx + 1), F)                   # how much each pixel around counts
+        for s in range(n):
+            t = (s + F(0.5)) / n - F(0.5)
+            dx, dy = t * vx + rx, t * vy + ry
+            q, r = int(dx), int(dy)
+            e, f = dx - q, dy - r
+            part[r, q] += (1 - e) * (1 - f) / n
+            part[r, q + 1] += e * (1 - f) / n
+            part[r + 1, q] += (1 - e) * f / n
+            part[r + 1, q + 1] += e * f / n
+        for r in range(2 * ry + 1):
+            for q in range(2 * rx + 1):
+                g, dx, dy = part[r, q], q - rx, r - ry
+                if g < F(1e-3):
+                    continue
+                xa, xb = max(x0, -dx), min(x1, w - dx)
+                for y in range(max(y0, -dy), min(y1, h - dy)):
+                    i, j = 4 * (y * w + xa), 4 * ((y + dy) * w + xa + dx)
+                    for z in range(4 * (xb - xa)):
+                        b[i + z] += g * a[j + z]
+
+
+@nb.njit(parallel=True, cache=True, fastmath=True, error_model="numpy")
+def _blame(drawn, photo, active, sharpness, wish, loss):
+    """The smeared drawing against the photo, as in _tile mode 1: the derivative for every pixel into wish, the mean difference
+    of every tile into loss. The fourth channel of drawn: how much of a pixel's line of motion was drawn at all."""
+    h, w = drawn.shape[0], drawn.shape[1]
+    nx = (w + T - 1) // T
+    for c in nb.prange(len(active)):
+        if not active[c]:
+            continue
+        x0, y0 = c % nx * T, c // nx * T
+        wd, ht = min(w, x0 + T) - x0, min(h, y0 + T) - y0
+        d, total = np.zeros((T, T), F), 0.0
+        wish[y0:y0 + ht, x0:x0 + wd] = 0
+        for ch in range(3):
+            for y in range(ht):
+                for x in range(wd):
+                    m = drawn[y0 + y, x0 + x, 3]
+                    d[y, x] = drawn[y0 + y, x0 + x, ch] / m - photo[y0 + y, x0 + x, ch] if m > F(0.3) else F(0)
+                    s = np.sqrt(d[y, x] * d[y, x] + F(4e-4))
+                    total += s
+                    wish[y0 + y, x0 + x, ch] += d[y, x] / s
+            for y in range(ht):
+                for x in range(wd - 1):
+                    f = d[y, x + 1] - d[y, x]
+                    f = sharpness * f / np.sqrt(f * f + F(4e-4))
+                    wish[y0 + y, x0 + x + 1, ch] += f
+                    wish[y0 + y, x0 + x, ch] -= f
+            for y in range(ht - 1):
+                for x in range(wd):
+                    f = d[y + 1, x] - d[y, x]
+                    f = sharpness * f / np.sqrt(f * f + F(4e-4))
+                    wish[y0 + y + 1, x0 + x, ch] += f
+                    wish[y0 + y, x0 + x, ch] -= f
+        loss[c] = total / (3 * wd * ht)
+
+
+@nb.njit(parallel=True, cache=True)
+def _touch(order, p, w, h, active):
+    """Which of these splats reach a screen tile that is worked on."""
+    nx, out = (w + T - 1) // T, np.zeros(len(order), np.bool_)
+    for q in nb.prange(len(order)):
+        i = order[q]
+        a0, a1 = max(0, int(p[i, 0] - p[i, 5])) // T, min(w - 1, int(p[i, 0] + p[i, 5])) // T
+        for b in range(max(0, int(p[i, 1] - p[i, 6])) // T, min(h - 1, int(p[i, 1] + p[i, 6])) // T + 1):
+            for a in range(a0, a1 + 1):
+                out[q] |= active[b * nx + a]
+    return out
+
+
+@nb.njit(parallel=True, cache=True, fastmath=True, error_model="numpy")
 def _learn(order, first, grad, p, m, w2c, k, xyz, logs, quat, logit, rgb, op, m1, m2, count, rate, beta1, beta2, start_up,
            top_size, free):
     """Adam step for the splats that were on the screen."""
@@ -267,7 +359,7 @@ def _learn(order, first, grad, p, m, w2c, k, xyz, logs, quat, logit, rgb, op, m1
         s, g, n0, n1, step = np.empty(9, F), np.empty(13, F), np.empty(3, F), np.empty(3, F), np.empty(13, F)
         for q in range(part * len(order) // parts, (part + 1) * len(order) // parts):
             i = order[q]
-            if free[i] < 0:
+            if free[i] < 0 or first[q] == first[q + 1]:                # not on a tile that was worked on
                 continue
             s[:] = 0
             for e in range(first[q], first[q + 1]):
@@ -345,8 +437,10 @@ class Painter:
         self._p, self._m, self._seen, self._all = np.empty((0, 7), F), np.empty((0, 6), F), {}, np.empty(0, np.int32)
         self.start_up = np.stack([1 - b ** np.arange(4000.0) for b in (0.9, 0.99)], 1).clip(1e-3).astype(F)            # Adam
 
-    def _view(self, w2c: np.ndarray, k: Sequence[float], name: Optional[int] = None, active: Optional[np.ndarray] = None):
-        """name: a photo that comes back again and again; the splats that show in it are remembered."""
+    def _view(self, w2c: np.ndarray, k: Sequence[float], name: Optional[int] = None, active: Optional[np.ndarray] = None,
+              among: Optional[np.ndarray] = None):
+        """name: a photo that comes back again and again; the splats that show in it, on the screen tiles in among, are remembered.
+        active: the tiles that are worked on this time, some of those in among."""
         n, w, h = len(self.xyz), int(k[4]), int(k[5])
         if self._p.shape[0] != n:
             self._p, self._m, self._seen, self._all = np.empty((n, 7), F), np.empty((n, 6), F), {}, np.arange(n, dtype=np.int32)
@@ -357,7 +451,8 @@ class Painter:
         order = _order(key, rows)
         if name is not None:
             if uses == 0:
-                self._seen[name] = (np.sort(order), 1)
+                there = order if among is None else order[_touch(order, self._p, w, h, among)]
+                self._seen[name] = (np.sort(there), 1)
             elif uses < 12:
                 self._seen[name] = (rows, uses + 1)
             else:
@@ -374,21 +469,53 @@ class Painter:
         return out
 
     def step(self, photo: np.ndarray, w2c: np.ndarray, k: Sequence[float], rate: np.ndarray, top_size: float = -2.3,
-             sharpness: float = 0.5, name: Optional[int] = None, active: Optional[np.ndarray] = None) -> np.ndarray:
-        """One adjustment towards one photo. active: only these screen tiles. Returns the mean difference on each tile."""
-        w, h, w2c, k4, p, m, order, first, start, entry, splat, active = self._view(w2c, k, name, active)
-        grad, loss = np.zeros((len(entry), 9), F), np.zeros(len(active), F)
-        _draw(w, h, start, entry, splat, p, self.op, self.rgb, np.ascontiguousarray(photo, F), np.zeros((1, 1, 4), F), grad, 1,
-              F(sharpness), active, loss)
+             sharpness: float = 0.5, name: Optional[int] = None, active: Optional[np.ndarray] = None,
+             among: Optional[np.ndarray] = None, smear: Optional[np.ndarray] = None) -> np.ndarray:
+        """One adjustment towards one photo. active: only these screen tiles. smear: how far everything moved during the exposure,
+        x and y in pixels for every screen tile. Returns the mean difference on each tile."""
+        w, h, w2c, k4, p, m, order, first, start, entry, splat, active = self._view(w2c, k, name, active, among)
+        grad, loss, photo = np.zeros((len(entry), 9), F), np.zeros(len(active), F), np.ascontiguousarray(photo, F)
+        if smear is not None:
+            photo, loss = self._wish(photo, w, h, start, entry, splat, p, active, smear, sharpness)
+        _draw(w, h, start, entry, splat, p, self.op, self.rgb, photo, np.zeros((1, 1, 4), F), grad, 1 if smear is None else 3,
+              F(sharpness), active, loss if smear is None else np.zeros(len(active), F))
         _learn(order, first, grad, p, m, w2c, k4, self.xyz, self.logs, self.quat, self.logit, self.rgb, self.op, self.m1, self.m2,
                self.count, rate, F(0.9), F(0.99), self.start_up, F(top_size), self.free)
         return loss
 
-    def measure(self, photo: np.ndarray, w2c: np.ndarray, k: Sequence[float]) -> Tuple[np.ndarray, np.ndarray]:
-        """Which splats show in a photo, and for each: sum of difference, contrast and share. photo has contrast as 4th channel."""
-        w, h, _, _, p, _, order, first, start, entry, splat, active = self._view(w2c, k)
+    def _wish(self, photo, w, h, start, entry, splat, p, active, smear, sharpness):
+        """What a smeared photo asks for: draw, smear the drawing in the same way, compare, lead the differences back along the smear."""
+        move, one = np.ascontiguousarray(smear, F), np.zeros((1, 9), F)
+        drawn, seen, wish, loss = np.zeros((h, w, 4), F), np.zeros((h, w, 4), F), np.zeros((h, w, 4), F), np.zeros(len(active), F)
+        _draw(w, h, start, entry, splat, p, self.op, self.rgb, drawn, drawn, one, 4, F(0), active, loss)
+        _along(drawn, move, active, seen)
+        _blame(seen, photo, active, F(sharpness), wish, loss)
+        _along(wish, move, active, seen)
+        return seen, loss
+
+    def seen_as(self, w2c: np.ndarray, k: Sequence[float], smear: Optional[np.ndarray] = None,
+                active: Optional[np.ndarray] = None) -> np.ndarray:
+        """The picture (h, w, 4) as a photo with this smear would show it; tiles that are not drawn stay 0."""
+        w, h, _, _, p, _, _, _, start, entry, splat, active = self._view(w2c, k, None, active)
+        out = np.zeros((h, w, 4), F)
+        _draw(w, h, start, entry, splat, p, self.op, self.rgb, out, out, np.zeros((1, 9), F), 4, F(0), active, np.zeros(len(active), F))
+        return out if smear is None else self.smeared(out, smear, active)
+
+    @staticmethod
+    def smeared(drawn: np.ndarray, smear: Optional[np.ndarray], active: np.ndarray) -> np.ndarray:
+        """A picture made by seen_as, as if everything had moved during the exposure."""
+        if smear is None:
+            return drawn
+        out = np.zeros_like(drawn)
+        _along(drawn, np.ascontiguousarray(smear, F), active, out)
+        return out / np.maximum(out[..., 3:], F(1e-3))
+
+    def measure(self, values: np.ndarray, w2c: np.ndarray, k: Sequence[float], active: Optional[np.ndarray] = None
+                ) -> Tuple[np.ndarray, np.ndarray]:
+        """Which splats show in a photo, and for each: the sum of both values (h, w, 2) over the pixels where it shows, and its share."""
+        w, h, _, _, p, _, order, first, start, entry, splat, active = self._view(w2c, k, None, active)
         grad = np.zeros((len(entry), 9), F)
-        _draw(w, h, start, entry, splat, p, self.op, self.rgb, np.ascontiguousarray(photo, F), np.zeros((1, 1, 4), F), grad, 2, F(0),
+        _draw(w, h, start, entry, splat, p, self.op, self.rgb, np.ascontiguousarray(values, F), np.zeros((1, 1, 4), F), grad, 2, F(0),
               active, np.zeros(len(active), F))
         return order, np.add.reduceat(grad[:, :3], np.minimum(first[:-1], max(0, len(grad) - 1))) * (np.diff(first) > 0)[:, None]
 
@@ -404,18 +531,22 @@ class Painter:
             old = getattr(self, name)
             setattr(self, name, np.concatenate([old, new[name].astype(old.dtype)]))
 
+    def halve(self, rows: np.ndarray) -> None:
+        """Cuts these splats in two across their longest side. The halves come at the end, first all of one side, then the other."""
+        i, long_ = np.arange(len(rows)), self.logs[rows].argmax(1)
+        q = self.quat[rows]
+        side = np.stack(_matrix.py_func(q[:, 0], q[:, 1], q[:, 2], q[:, 3]), 1).reshape(-1, 3, 3)[i, :, long_] * np.exp(self.logs[rows, long_])[:, None]
+        part = {name: np.concatenate([getattr(self, name)[rows]] * 2) for name in self.PARTS}
+        part["xyz"] = np.concatenate([part["xyz"][:len(rows)] - 0.4 * side, part["xyz"][:len(rows)] + 0.4 * side]).astype(F)
+        part["logs"][np.arange(2 * len(rows)), np.tile(long_, 2)] += np.log(F(0.6))
+        part["m1"][:], part["m2"][:], part["count"][:] = 0, 0, 0
+        self.drop(np.isin(np.arange(len(self.xyz)), rows))
+        for name in self.PARTS:
+            setattr(self, name, np.concatenate([getattr(self, name), part[name]]))
+
     def drop(self, gone: np.ndarray) -> None:
         for name in self.PARTS:
             setattr(self, name, getattr(self, name)[~gone])
-
-    def where(self, which: np.ndarray, w2c: np.ndarray, k: Sequence[float]) -> np.ndarray:
-        """For every screen tile: does one of these splats show on it (at least three of them)? 1 or 0."""
-        w, h, _, _, p, _, order = self._view(w2c, k, None, np.zeros(tiles(int(k[4]), int(k[5])), bool))[:7]
-        i = order[which[order]]
-        u, v = p[i, 0], p[i, 1]
-        i = (u >= 0) & (v >= 0) & (u < w) & (v < h)
-        c = (v[i] // T).astype(int) * ((w + T - 1) // T) + (u[i] // T).astype(int)
-        return (np.bincount(c, minlength=tiles(w, h)) >= 3).astype(F)
 
     def splats(self, least: float = 0.06) -> Tuple[Dict[str, np.ndarray], np.ndarray]:
         """The result, without splats that have become invisible; and which ones were kept."""

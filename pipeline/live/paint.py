@@ -16,6 +16,7 @@ import numpy as np
 
 SUB = 8                                   # samples along one side of a tile
 KEEP = 3                                  # photos blended per tile
+EXPOSURE = 1 / 60                         # seconds, usual indoors; details.exposed finds the true one
 
 
 class Views(NamedTuple):
@@ -23,6 +24,7 @@ class Views(NamedTuple):
     w2c: np.ndarray                       # (n, 3, 4) world to camera, x right, y down, z forward
     k: np.ndarray                         # (n, 6) fx, fy, cx, cy, w, h
     sharp: np.ndarray                     # (n,) 0 to 1
+    move: np.ndarray                      # (n, 6) turn (radians) and way (metres) per second: x right, y down, z ahead
 
 
 def to_view(pose: np.ndarray) -> np.ndarray:
@@ -123,13 +125,22 @@ def common(xyz, normal, w2c, k, front, shrink, small, shape, gain, near):
     return colour, count, same, apart
 
 
+@nb.njit(cache=True, fastmath=True, inline="always")
+def smear(m, x, y, d, fx, fy):
+    """How far a point moves in a photo during the exposure (pixels, right and down). m: turn and way of the camera in that time;
+    x, y: direction to the point (right and down for every metre ahead), d: how far ahead it is."""
+    return (fx * (m[0] * x * y - m[1] * (1 + x * x) + m[2] * y - (m[3] - x * m[5]) / d),
+            fy * (m[0] * (1 + y * y) - m[1] * x * y - m[2] * x - (m[4] - y * m[5]) / d))
+
+
 @nb.njit(parallel=True, cache=True, fastmath=True)
-def choose(xyz, normal, w2c, k, sharp, front, shrink, small=None, shape=None, gain=None, usual=None, limit=0.0):
-    """The best KEEP photos for every tile: numbers (-1 = none) and scores. With usual (the colours from common): photos that show
-    something quite different in that place are passed over, because somebody or something stood in front."""
+def choose(xyz, normal, w2c, k, sharp, move, front, shrink, keep=KEEP, small=None, shape=None, gain=None, usual=None, limit=0.0):
+    """The best photos for every tile: numbers (-1 = none) and scores. move: turn and way of the camera during the exposure.
+    With usual (the colours from common): photos that show something quite different in that place are passed over, because
+    somebody or something stood in front."""
     n, m = len(xyz), len(w2c)
-    best = np.full((n, KEEP), -1, np.int32)
-    score = np.zeros((n, KEEP), np.float32)
+    best = np.full((n, keep), -1, np.int32)
+    score = np.zeros((n, keep), np.float32)
     h, w = front.shape[1], front.shape[2]
     for i in nb.prange(n):
         x, y, z = xyz[i, 0], xyz[i, 1], xyz[i, 2]
@@ -150,8 +161,9 @@ def choose(xyz, normal, w2c, k, sharp, front, shrink, small=None, shape=None, ga
                   + (t[2, 0] * nx + t[2, 1] * ny + t[2, 2] * nz)) / np.sqrt(px * px + py * py + 1)
             if a < 0.15:
                 continue
-            s = a / (d * d) * sharp[f] * min(1.0, edge / 0.12)
-            if s <= score[i, KEEP - 1]:
+            right, down = smear(move[f], px, py, d, k[f, 0], k[f, 1])
+            s = a / (d * d * (1 + right * right + down * down)) * sharp[f] * min(1.0, edge / 0.12)
+            if s <= score[i, keep - 1]:
                 continue
             c, r = min(w - 1, int(u / shrink)), min(h - 1, int(v / shrink))
             if front[f, r, c] < d - 0.035 - 2.2 * d * shrink / k[f, 0] * np.sqrt(1 - min(1.0, a) ** 2) / a:
@@ -161,12 +173,56 @@ def choose(xyz, normal, w2c, k, sharp, front, shrink, small=None, shape=None, ga
                 if max(abs(small[f, r, c, 0] * gain[f, 0] - usual[i, 0]), abs(small[f, r, c, 1] * gain[f, 1] - usual[i, 1]),
                        abs(small[f, r, c, 2] * gain[f, 2] - usual[i, 2])) > limit:
                     continue
-            j = KEEP - 1
+            j = keep - 1
             while j > 0 and s > score[i, j - 1]:
                 score[i, j], best[i, j] = score[i, j - 1], best[i, j - 1]
                 j -= 1
             score[i, j], best[i, j] = s, f
     return best, score
+
+
+@nb.njit(parallel=True, cache=True, fastmath=True)
+def where_best(xyz, normal, half, w2c, k, front, shrink, best, part, side):
+    """For every photo and each of its screen tiles (side pixels, on the photo at size part): the share of the surface there that
+    has this photo among its best ones; -1 where no surface shows. half: half the side of a surface tile."""
+    m, h, w = len(w2c), front.shape[1], front.shape[2]
+    most = 0
+    for f in range(m):
+        most = max(most, int(np.ceil(k[f, 4] * part / side)) * int(np.ceil(k[f, 5] * part / side)))
+    out = np.full((m, most), np.float32(-1))
+    for f in nb.prange(m):
+        nx, ny = int(np.ceil(k[f, 4] * part / side)), int(np.ceil(k[f, 5] * part / side))
+        mine, all_ = np.zeros(nx * ny, np.float32), np.zeros(nx * ny, np.float32)
+        t = w2c[f]
+        for i in range(len(xyz)):
+            x, y, z = xyz[i, 0], xyz[i, 1], xyz[i, 2]
+            d = t[2, 0] * x + t[2, 1] * y + t[2, 2] * z + t[2, 3]
+            if d < 0.2 or d > 8:
+                continue
+            px = (t[0, 0] * x + t[0, 1] * y + t[0, 2] * z + t[0, 3]) / d
+            py = (t[1, 0] * x + t[1, 1] * y + t[1, 2] * z + t[1, 3]) / d
+            u, v = px * k[f, 0] + k[f, 2], py * k[f, 1] + k[f, 3]
+            if u < 0 or v < 0 or u >= k[f, 4] or v >= k[f, 5]:
+                continue
+            a = -((t[0, 0] * normal[i, 0] + t[0, 1] * normal[i, 1] + t[0, 2] * normal[i, 2]) * px + (t[1, 0] * normal[i, 0]
+                  + t[1, 1] * normal[i, 1] + t[1, 2] * normal[i, 2]) * py + (t[2, 0] * normal[i, 0] + t[2, 1] * normal[i, 1]
+                  + t[2, 2] * normal[i, 2])) / np.sqrt(px * px + py * py + 1)
+            a = max(a, 0.15)
+            if front[f, min(h - 1, int(v / shrink)), min(w - 1, int(u / shrink))] < d - 0.035 - 2.2 * d * shrink / k[f, 0] * np.sqrt(1 - min(1.0, a) ** 2) / a:
+                continue
+            is_mine = False
+            for j in range(best.shape[1]):
+                is_mine |= best[i, j] == f
+            r = half * k[f, 0] / d
+            for b in range(int(max(0.0, v - r) * part / side), min(ny - 1, int((v + r) * part / side)) + 1):
+                for c in range(int(max(0.0, u - r) * part / side), min(nx - 1, int((u + r) * part / side)) + 1):
+                    all_[b * nx + c] += 1
+                    if is_mine:
+                        mine[b * nx + c] += 1
+        for c in range(nx * ny):
+            if all_[c] > 0:
+                out[f, c] = mine[c] / all_[c]
+    return out
 
 
 @nb.njit(parallel=True, cache=True, fastmath=True)
@@ -194,8 +250,9 @@ def sample(img, gain, w2c, k, xyz, ua, va, rows, w, colour, total):
         total[i] += g
 
 
-def even_out(seen: np.ndarray, colour: np.ndarray, count: int, rounds: int = 12) -> np.ndarray:
-    """One brightness factor per photo and colour, so that the same place looks the same in every photo.
+def even_out(seen: np.ndarray, colour: np.ndarray, count: int, rounds: int = 4) -> np.ndarray:
+    """One brightness factor per photo and colour, so that the same place looks the same in every photo: least squares over all
+    places at once. Places that photos show quite differently, because of a reflection or something in front, count less every round.
 
     seen (n, m) photo numbers or -1, colour (n, m, 3) what each photo shows at that place.
     """
@@ -204,19 +261,22 @@ def even_out(seen: np.ndarray, colour: np.ndarray, count: int, rounds: int = 12)
     gain = np.ones((count, 3))
     if not ok.any():
         return gain
+    from scipy.sparse import csr_matrix, diags
     rows, cols = np.nonzero(ok)
     f, log = seen[rows, cols], np.log(colour[rows, cols])
-    n = len(seen)
-    g = np.zeros((count, 3))
-    here = np.maximum(np.bincount(rows, minlength=n), 1)[:, None]
-    per = np.bincount(f, minlength=count)[:, None]
+    n, m = len(seen), len(rows)
+    photo, place = (csr_matrix((np.ones(m), (np.arange(m), v)), (m, size)).T.tocsr() for v, size in ((f, count), (rows, n)))
+    w = np.ones(m)
     for _ in range(rounds):
+        here = diags(1 / np.maximum(place @ w, 1e-9))                  # the true colour of every place falls out of the equations
+        both = place @ diags(w) @ photo.T
+        left = (photo @ diags(w) @ photo.T - both.T @ here @ both).toarray() + 0.01 * np.eye(count)
+        g = np.linalg.solve(left, both.T @ (here @ (place @ (w[:, None] * log))) - photo @ (w[:, None] * log))
         value = log + g[f]
-        mean = np.stack([np.bincount(rows, value[:, p], n) for p in range(3)], 1) / here
-        off = np.clip(mean[rows] - log, -0.7, 0.7)
-        g = np.stack([np.bincount(f, off[:, p], count) for p in range(3)], 1) / (per + 30.0)
-        g -= np.average(g, axis=0, weights=per[:, 0] + 1e-9)
-    return np.exp(g)
+        off = np.abs(value - (here @ (place @ (w[:, None] * value)))[rows]).max(1)
+        w = 1 / (1 + (off / 0.06) ** 2)
+    g -= np.average(g, axis=0, weights=np.bincount(f, minlength=count) + 1e-9)
+    return np.exp(np.clip(g, -1.2, 1.2))
 
 
 @nb.njit(cache=True, fastmath=True)

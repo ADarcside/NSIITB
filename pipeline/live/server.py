@@ -174,17 +174,17 @@ class Program:
             jpg, png = body[8 + n:8 + n + a], body[8 + n + a:8 + n + a + b]
             pose = None if v.get("pose") is None else np.array(v["pose"], float).reshape(4, 4).T
             i, t, part = int(v["i"]), float(v["t"]), int(v.get("part", 0))
-            k, kd = (None if v.get(key) is None else [float(x) for x in v[key]] for key in ("k", "kd"))
+            k, kd, move = (None if v.get(key) is None else [float(x) for x in v[key]] for key in ("k", "kd", "move"))
             if len(jpg) != a or len(png) != b or not 1 <= i < 10 ** 6 or (pose is not None and not np.isfinite(pose).all()):
                 raise ValueError
-            if (a and jpg[:2] != b"\xff\xd8") or (b and png[:8] != b"\x89PNG\r\n\x1a\n") or any(q and len(q) != 6 for q in (k, kd)):
+            if (a and jpg[:2] != b"\xff\xd8") or (b and png[:8] != b"\x89PNG\r\n\x1a\n") or any(q and len(q) != 6 for q in (k, kd, move)):
                 raise ValueError
         except (ValueError, KeyError, TypeError, AttributeError):
             raise Bad(400, "broken picture") from None
         if self.closed(str(v.get("capture"))):                         # sent again after DONE, because the answer got lost
             return dict(have=i, closed=True)
         w = self.writer(str(v.get("capture")), v.get("name", ""), v.get("size"))
-        w.add(t, pose, jpg or None, k, png or None, kd, part, i)
+        w.add(t, pose, jpg or None, k, png or None, kd, part, i, move)
         self.seen["at"] = time.time()
         return dict(have=len(w.known))
 

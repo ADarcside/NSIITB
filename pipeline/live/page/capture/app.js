@@ -10,7 +10,8 @@ import * as store from './store.js';
 import { lens, open, supported } from './xr.js';
 
 const $ = id => document.getElementById(id), page = $('page'), hud = $('hud');
-const DEPTH_MS = 190, PHOTO_MS = 390, TURN_SLOW = 45, TURN_FAST = 75;            // how often, and degrees per second
+const DEPTH_MS = 190, PHOTO_MS = 390, PHOTO_MAX = 1000;                         // how often
+const TURN_CALM = 6, TURN_SLOW = 45, TURN_FAST = 75;                             // degrees per second: 6 smear a photo by about 1 pixel, 45 by 10
 const buzz = p => navigator.vibrate?.(p);
 const clock = s => `${Math.floor(s / 60)}:${String(Math.floor(s % 60)).padStart(2, '0')}`;
 const el = (tag, set = {}, ...inside) => { const e = Object.assign(document.createElement(tag), set); e.append(...inside); return e; };
@@ -154,7 +155,7 @@ async function film(room, again = false) {
   }
   const { worker } = alive;
   const sender = new Sender(room), say = $('say'), labels = $('labels');
-  let paint = null, state = null, inFlight = 0, lastDepth = -1e9, lastPhoto = -1e9, before = null, slowUntil = 0, dark = 0;
+  let paint = null, state = null, inFlight = 0, lastDepth = -1e9, lastPhoto = -1e9, before = null, pace = [0, 0], slowUntil = 0, dark = 0;
   let sv = null, ended = null, message = '', tagTime = 0, lostAt = 0, wasLost = false, ghost = null, waitMatch = again, base = null, resets = 0, gapCount = null, asked = false;
   let started = 0;
   if (again) room.part++;
@@ -284,13 +285,19 @@ async function film(room, again = false) {
     if (f.pose) base = room.joins[room.part] ? mul(room.joins[room.part], f.pose) : f.pose;
 
     // how fast is the phone turning?
-    let speed = 0;
-    if (f.pose && before) speed = angle(before.pose, f.pose) / Math.max(1e-3, (now - before.time) / 1000);
+    let speed = 0, move = null;
+    if (f.pose && before && now > before.time) {
+      speed = angle(before.pose, f.pose) / ((now - before.time) / 1000);
+      move = motion(before.pose, f.pose, (now - before.time) / 1000);
+    }
+    const calmer = 0.5 * (pace[1] + speed), dip = pace[0] >= pace[1] && calmer > pace[1];      // just past the slowest moment of a swing
+    pace = [pace[1], calmer];
     if (f.pose && (!before || now - before.time > 60)) before = { pose: Float32Array.from(f.pose), time: now };
     if (speed > TURN_FAST) { if (now > slowUntil) buzz([60, 80, 60]); slowUntil = now + 900; }
 
-    if (inFlight < 3 && now - lastDepth >= DEPTH_MS && f.view) {
-      const photoDue = now - lastPhoto >= PHOTO_MS && (speed < TURN_SLOW || now - lastPhoto > 1000);
+    // a photo when the hand is quiet, or at the slowest moment of its swing: turning smears it
+    const photoDue = now - lastPhoto >= PHOTO_MS && (speed < TURN_CALM || (dip && speed < TURN_SLOW) || now - lastPhoto > PHOTO_MAX);
+    if (inFlight < 3 && (now - lastDepth >= DEPTH_MS || photoDue) && f.view) {
       const depth = f.tracking ? f.depth() : null, photo = photoDue ? f.photo() : null;
       if (depth || photo) {
         lastDepth = now;
@@ -299,7 +306,7 @@ async function film(room, again = false) {
         if (pose) room.last = Array.from(base);
         inFlight++;
         worker.postMessage({ type: 'picture', now, i: room.next++, t: (now - started) / 1000 + baseTime, part: room.part, lens: lens(f.projection), save: true,
-          pose, fuse: speed < TURN_SLOW, join: room.joins[room.part] || null, depth, photo }, [...(depth ? [depth.raw] : []), ...(photo ? [photo.data.buffer] : [])]);
+          pose, move, fuse: speed < TURN_SLOW, join: room.joins[room.part] || null, depth, photo }, [...(depth ? [depth.raw] : []), ...(photo ? [photo.data.buffer] : [])]);
       }
     }
     room.seconds = baseTime + (now - started) / 1000;
@@ -369,6 +376,13 @@ function inverse(m) {
 function level(m) {
   const a = Math.atan2(m[8], m[0]), c = Math.cos(a), s = Math.sin(a);
   return new Float32Array([c, 0, -s, 0, 0, 1, 0, 0, s, 0, c, 0, m[12], m[13], m[14], 1]);
+}
+
+/** Turn (radians per second) and way (metres per second) from pose a to pose b in s seconds, along the camera's own axes: x right, y down, z ahead */
+function motion(a, b, s) {
+  const m = (r, c) => a[r * 4] * b[c * 4] + a[r * 4 + 1] * b[c * 4 + 1] + a[r * 4 + 2] * b[c * 4 + 2];
+  const way = r => a[r * 4] * (b[12] - a[12]) + a[r * 4 + 1] * (b[13] - a[13]) + a[r * 4 + 2] * (b[14] - a[14]);
+  return [(m(2, 1) - m(1, 2)) / 2, -(m(0, 2) - m(2, 0)) / 2, -(m(1, 0) - m(0, 1)) / 2, way(0), -way(1), -way(2)].map(v => +(v / s).toFixed(4));
 }
 
 function angle(a, b) {
