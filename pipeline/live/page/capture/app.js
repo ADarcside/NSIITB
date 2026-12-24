@@ -12,6 +12,7 @@ import { lens, open, supported } from './xr.js';
 const $ = id => document.getElementById(id), page = $('page'), hud = $('hud');
 const DEPTH_MS = 190, PHOTO_MS = 390, PHOTO_MAX = 1000;                         // how often
 const TURN_CALM = 6, TURN_SLOW = 45, TURN_FAST = 75;                             // degrees per second: 6 smear a photo by about 1 pixel, 45 by 10
+const APPLE = /iPhone|iPad/.test(navigator.userAgent) && location.protocol === 'https:' ? 'On an iPhone: press "iPhone, or no internet at all" under the code on the laptop, and scan that one.' : '';     // Safari lets no public page talk to a laptop
 const buzz = p => navigator.vibrate?.(p);
 const clock = s => `${Math.floor(s / 60)}:${String(Math.floor(s % 60)).padStart(2, '0')}`;
 const el = (tag, set = {}, ...inside) => { const e = Object.assign(document.createElement(tag), set); e.append(...inside); return e; };
@@ -32,7 +33,7 @@ async function home() {
   const video = el('input', { type: 'file', accept: 'video/*', hidden: true, onchange: () => video.files[0] && sendVideo(video.files[0], name, given()) });
   show(el('h1', {}, can ? 'Stand in the doorway' : 'Film a normal video'),
     el('p', {}, can ? 'Hold the phone upright. Press START, then walk slowly through the room.'
-      : 'This phone cannot measure while filming. Walk slowly through the room with the normal camera, then send the video from here.'),
+      : 'This phone cannot measure while filming. Walk slowly through the room with the normal camera, then send the video from here.'), ...(APPLE ? [el('p', {}, APPLE)] : []),
     box, el('div', { className: 'grow' }),
     ...waiting.map(r => el('div', { className: 'card' }, el('b', {}, `${r.name}: ${clock(r.seconds)} saved`),
       el('div', { className: 'row' }, ...(can ? [button('CONTINUE', () => film(r, true))] : []), button('BUILD IT', () => finish(r))))),
@@ -132,7 +133,7 @@ async function sendVideo(file, room, size) {
   const text = el('p', {}, 'Keep this page open.'), bar = el('i', { style: 'width:0%' }), title = el('h1', {}, 'Sending the video'), last = el('div', { className: 'row' });
   let stop = false;
   show(title, text, el('div', { className: 'bar' }, bar), el('div', { className: 'grow' }), last, button('BACK', () => { stop = true; home(); }));
-  if (!(await hello())) { text.textContent = 'The laptop is not near. Scan the QR code on the laptop, then try again.'; return; }
+  if (!(await hello())) { text.textContent = APPLE || 'The laptop is not near. Scan the QR code on the laptop, then try again.'; return; }
   const x = new XMLHttpRequest();                         // fetch cannot show the progress of an upload
   x.open('POST', `http://${laptop.address}/video?name=${encodeURIComponent(file.name)}&room=${encodeURIComponent(room)}&size=${(size || []).join('x')}`);
   x.setRequestHeader('x-key', laptop.key);

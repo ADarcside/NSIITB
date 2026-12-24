@@ -85,7 +85,7 @@ def test_outline_and_hints(tmp_path):
 
 
 @pytest.mark.skipif(not NODE, reason="needs Node")
-@pytest.mark.parametrize("can, says", [("1", ("Stand in the doorway", "START", "PHONE CHECK", "Room 3")), ("0", ("Film a normal video", "SEND A VIDEO"))])
+@pytest.mark.parametrize("can, says", [("1", ("Stand in the doorway", "START", "PHONE CHECK", "Room 3")), ("0", ("Film a normal video", "On an iPhone", "SEND A VIDEO"))])
 def test_first_screen_of_the_phone_page(tmp_path, can, says):
     """Two rooms are on the phone already, one of them not built yet."""
     page = Path(__file__).parents[2] / "pipeline" / "live" / "page"

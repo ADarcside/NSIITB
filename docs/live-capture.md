@@ -27,7 +27,7 @@ The `namma-space` site has to lie next to this folder, or give its place with `-
 4. Stand in the doorway, press **START**, walk slowly. Green is measured, orange is missing, the arrow shows the way to the next gap. Nothing has to be typed; the size of the room can be given, but does not have to be.
 5. Press **DONE**. If the laptop is near, the room is ready about a minute later and gets sharper for some minutes more.
 
-If the laptop is not near, the recording stays on the phone and is copied later, or saved as one file. If the phone cannot measure (every iPhone, some Android phones), send a normal video from the same page.
+If the laptop is not near, the recording stays on the phone and is copied later, or saved as one file. If the phone cannot measure (every iPhone, some Android phones), send a normal video from the same page. On an iPhone press **iPhone, or no internet at all** under the code first and scan that one, because Safari lets no public page talk to a laptop.
 
 ## Old video
 

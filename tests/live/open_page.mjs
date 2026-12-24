@@ -11,8 +11,8 @@ class Part {
 }
 const parts = {}, put = (name, value) => Object.defineProperty(globalThis, name, { value, configurable: true, writable: true });
 put('document', { getElementById: id => (parts[id] ||= new Part(id)), createElement: tag => new Part(tag), addEventListener() {} });
-put('navigator', process.argv[3] === '1' ? { xr: { isSessionSupported: async () => true } } : {});
-put('location', { hash: '', host: 'phone', pathname: '/' });
+put('navigator', process.argv[3] === '1' ? { xr: { isSessionSupported: async () => true } } : { userAgent: 'iPhone' });
+put('location', { hash: '', host: 'phone', pathname: '/', protocol: 'https:' });
 put('history', { replaceState() {} });
 put('localStorage', { getItem: k => (k === 'namma-checked' ? '1' : null), setItem() {} });
 put('scrollTo', () => {});
