@@ -60,7 +60,7 @@ def pictures(film: Union[str, Path], into: Path, log: Log = lambda text: None) -
         if not cap.isOpened():
             raise CaptureError("This film cannot be opened. Save it as .mp4 (H.264) and try again")
         rate, frames = cap.get(cv2.CAP_PROP_FPS) or 30.0, cap.get(cv2.CAP_PROP_FRAME_COUNT)
-        cap.release()
+        del cap
         rate = rate if 1 < rate < 250 else 30.0
         seconds = frames / rate if frames > 0 else 0.0
         out = _long(film, into, seconds) if seconds > LONG_FILM else _short(film, into, rate)
@@ -114,7 +114,7 @@ def _long(film: Path, into: Path, seconds: float) -> List[Picture]:
                     _keep(best[1], file, how)
                     out.append(Picture(float(times[i]), file))
         finally:
-            cap.release()
+            del cap
         return out
     with ThreadPoolExecutor(readers) as pool:
         return [p for part in pool.map(read, np.array_split(np.arange(count), readers)) for p in part]
@@ -153,7 +153,7 @@ def _short(film: Path, into: Path, rate: float, share: float = 0.07) -> List[Pic
                 since, last = since - way, at
                 waiting = [(a, b, c - way, d) for a, b, c, d in waiting if b > at]
     finally:
-        cap.release()
+        del cap
     if len(out) > MOST:                                                # leave out those that moved least
         way = np.cumsum([w + 0.01 for _, w in out])
         keep = np.unique(np.searchsorted(way, np.linspace(way[0], way[-1], MOST)).clip(0, len(out) - 1))

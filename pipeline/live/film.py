@@ -105,7 +105,8 @@ def hdr(film: Union[str, Path]) -> Tuple[int, Dict[int, int]]:
 
 
 def open_film(film: Union[str, Path]) -> Tuple[cv2.VideoCapture, int]:
-    """The opened film, and how its pictures write brightness: give that to normal()."""
+    """The opened film, and how its pictures write brightness: give that to normal(). Close it with del, not with release():
+    there OpenCV lets go of _AsFilmed at a moment when Python must not be touched, and the whole program stops."""
     how, other = hdr(film)
     if not how:
         return cv2.VideoCapture(str(film)), 0
