@@ -37,7 +37,7 @@ Choose the file and give the size of the room. A camera alone cannot tell metres
 - **Measured room:** camera path, lens and depth are found from the pictures alone. It takes the place of the sketch under the same address.
 - If the film does not allow it, the sketch stays and the page says why.
 
-Best films: walk while filming, turn slowly (a quarter turn in about four seconds), switch all lights on. Smear from fast turning is what makes a room look soft, more than anything else. If the camera app has a shutter setting, 1/120 s or faster.
+Best films: hold the phone upright (sideways it misses the upper half of the walls, and that stays NOT SEEN), walk while filming, turn slowly (a quarter turn in about four seconds), switch all lights on. Smear from fast turning is what makes a room look soft, more than anything else. If the camera app has a shutter setting, 1/120 s or faster.
 
 The sizes only set the scale. If one of them does not fit the film, the room says so ("Check the length") and the measured value is used. Sizes in feet are recognised by the height of the camera.
 
@@ -80,6 +80,7 @@ Everything here was measured with **simulated recordings**: a stand-in phone, fi
 | Phone, hall IIT Bombay | about 1.5 min | not timed | 15.96 x 9.81 x 2.93 m (16.0 x 9.7 x 3.05) |
 | Drone, K-720, 90 s flight | about 1 min | 10 min | 6.32 x 3.82 x 2.68 m |
 | Old film, K-720, 100 s | sketch after 13 s, measured room after 5 to 10 min | 10 min more | 6.41 x 3.93 m, height from the tape |
+| The same as an iPhone films it: sideways, HDR, bent by movement, focus not steady | sketch after 26 s, measured room after 5 min | 10 min more | 6.32 x 3.85 m, height from the tape |
 
 A film of 8 minutes needs 10 to 15 minutes until the measured room is there. Longer films need hardly more, because at most 900 pictures are used.
 
