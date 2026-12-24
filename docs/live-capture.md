@@ -80,9 +80,9 @@ Everything here was measured with **simulated recordings**: a stand-in phone, fi
 | Phone, hall IIT Bombay | about 1.5 min | not timed | 15.96 x 9.81 x 2.93 m (16.0 x 9.7 x 3.05) |
 | Drone, K-720, 90 s flight | about 1 min | 10 min | 6.32 x 3.82 x 2.68 m |
 | Old film, K-720, 100 s | sketch after 13 s, measured room after 5 to 10 min | 10 min more | 6.41 x 3.93 m, height from the tape |
-| The same as an iPhone films it: sideways, HDR, bent by movement, focus not steady | sketch after 26 s, measured room after 5 min | 10 min more | 6.32 x 3.85 m, height from the tape |
+| The same as an iPhone films it: sideways, HDR, bent by movement, focus not steady | sketch after 26 s, measured room after 7 min | 10 min more | 6.31 x 3.85 m, height from the tape |
 
-A film of 8 minutes needs 10 to 15 minutes until the measured room is there. Longer films need hardly more, because at most 900 pictures are used.
+A film of 8 minutes needs 10 to 20 minutes until the measured room is there. Longer films need hardly more, because at most 900 pictures are used.
 
 The picture was compared with the true one from the same places (1.0 = as sharp as the true picture): sharpness 0.71 in K-720 and 0.82 in Room 3 from the phone, 0.63 from the old film, 0.64 from the drone. The refining stops after ten minutes, so a faster laptop gets further: with half more computing time K-720 reached 0.76. Rails and edges are clean from the phone, also away from the path that was walked. From an old film thin poles can be missing. Plain walls are still rougher than in a room trained for hours on a graphics card.
 
