@@ -90,6 +90,16 @@ def test_fixes_that_make_no_sense_are_refused(room):
     assert floor[1] < 0.75 * floor[0]                                  # the page tells the person
 
 
+def test_dark_recording_becomes_a_bright_room(tmp_path):
+    session = record(tmp_path / "c", walk(24))
+    for f in session.frames:
+        cv2.imwrite(str(f.image), (cv2.imread(str(f.image)) * 0.22).astype(np.uint8), [cv2.IMWRITE_JPEG_QUALITY, 95])
+    out = build(session, tmp_path / "site", polish=0, exact=False, log=quiet)
+    s, _, _ = in_room(out)
+    assert np.percentile(s["rgb"].mean(1), 90) > 0.5
+    assert "made brighter" in json.loads((out / "build.json").read_text(encoding="utf-8"))["note"]
+
+
 def test_two_pages_save_at_once(room):
     steps = lambda x: [dict(do="box", to=dict(x=x, z=0.0, length=0.4, width=0.4, y0=0.0, y1=0.4), name="Box")]
     with ThreadPoolExecutor() as pool:

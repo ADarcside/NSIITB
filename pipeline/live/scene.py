@@ -31,6 +31,7 @@ from pipeline.live.livemap import B, SPAN, LiveMap
 from pipeline.live.polish import Painter
 from pipeline.live.session import CaptureError, Frame, Session
 
+DARK = 100.0                              # a room whose bright parts are darker than this (0 to 255) is made brighter
 PLAIN = np.array([176, 180, 184])         # colour of made-up walls
 STRIPE = np.array([232, 140, 40])
 Log = Callable[[str], None]
@@ -507,6 +508,11 @@ def build(session: Session, site: Union[str, Path], name: Optional[str] = None, 
     frames, views, small = views_in_room(session, fit)
     front, shrink = in_front(whole, views)
     colour, seen, gain, agreed = colour_tiles(whole, frames, views, small, front, shrink)
+    bright = float(np.percentile(colour[seen].mean((1, 2, 3)), 95)) if seen.any() else 255.0
+    if bright < DARK:                                                  # the same factor for everything, so nothing new appears
+        lift = min(4.0, 180 / max(bright, 1))
+        colour, gain = np.clip(colour * lift, 0, 255).astype(colour.dtype), gain * lift
+        note = f"{note} The recording was dark, so the picture was made brighter.".strip()
     unseen = made_up & ~agreed                                         # nobody measured these, but photos show the rest of them
     unseen[made_up] = tidy(whole.xyz[made_up], unseen[made_up], seen[made_up])
     colour[unseen] = mark(Shape(*(v[unseen] for v in whole)))
