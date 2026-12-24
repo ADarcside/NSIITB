@@ -144,7 +144,7 @@ class Mission:
         if self.phase == "explore":
             if wish == "back":
                 return self._back(s, now, "Coming back")
-            if self._must_return(s, now, self._home_in):
+            if self._must_return(s, now, max(self._home_in, _far(s.position, self.home) / 0.5)):
                 return self._back(s, now, "Coming back: the time or the battery only just reaches")
         return self._fly(s, now)
 

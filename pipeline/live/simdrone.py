@@ -18,6 +18,7 @@ from pathlib import Path
 from typing import Dict, List, NamedTuple, Optional, Sequence, Tuple
 
 import cv2
+import numba as nb
 import numpy as np
 from scipy import ndimage
 from scipy.spatial.transform import Rotation
@@ -56,6 +57,43 @@ def solid_cubes(scene: Path) -> Tuple[np.ndarray, np.ndarray]:
     return solid, np.array([grid["origin"][0], 0.0, grid["origin"][1]])
 
 
+def dense(p: Painter, shape: Tuple[int, int, int], low: np.ndarray) -> np.ndarray:
+    """Cubes with as many splats as one of their faces is large. Fine specks hanging in the air are a fault of the scan. Floor and
+    ceiling always count."""
+    cube = np.floor((p.xyz - low) / 0.1).astype(int)
+    ok = ((cube >= 0) & (cube < shape)).all(1)
+    side = np.sort(np.exp(p.logs[ok]), 1)
+    cover = np.bincount(np.ravel_multi_index(tuple(cube[ok].T), shape), p.op[ok] * 2 * np.pi * side[:, 1] * side[:, 2], int(np.prod(shape))).reshape(shape)
+    full = cover > 0.01
+    full[:, [0, -1]] = True
+    return full
+
+
+@nb.njit(parallel=True, cache=True)
+def first_cube(solid, low, turn, eye, k, far):
+    """How far away the first solid cube is, for every pixel of a depth camera (not floor and ceiling); far where there is none."""
+    w, h = int(k[4]), int(k[5])
+    out = np.full((h, w), far, np.float32)
+    for v in nb.prange(h):
+        for u in range(w):
+            a, b = (u + 0.5 - k[2]) / k[0], -(v + 0.5 - k[3]) / k[1]
+            dx = turn[0, 0] * a + turn[0, 1] * b - turn[0, 2]
+            dy = turn[1, 0] * a + turn[1, 1] * b - turn[1, 2]
+            dz = turn[2, 0] * a + turn[2, 1] * b - turn[2, 2]
+            z = 0.1
+            while z < far:
+                x = int(np.floor((eye[0] + dx * z - low[0]) / 0.1))
+                y = int(np.floor((eye[1] + dy * z - low[1]) / 0.1))
+                q = int(np.floor((eye[2] + dz * z - low[2]) / 0.1))
+                if x < 0 or q < 0 or x >= solid.shape[0] or q >= solid.shape[2] or y < 1 or y >= solid.shape[1] - 1:
+                    break
+                if solid[x, y, q]:
+                    out[v, u] = z
+                    break
+                z += 0.04
+    return out
+
+
 def outline(scene: Path) -> Tuple[List[float], np.ndarray]:
     """Length, width and height of a room of the site, and where its middle lies: all that a drone is told."""
     try:
@@ -79,12 +117,13 @@ class SimDrone:
         self.size, middle = outline(scene)
         self.solid, self.low = solid_cubes(scene)
         self.low = self.low - middle
-        self.gap = ndimage.distance_transform_edt(np.pad(~self.solid, 1))[1:-1, 1:-1, 1:-1] * 0.1
         self.painter: Optional[Painter] = None
         if pictures:
             self.painter = _painter(scene, "full.spz", middle)
             self.rough = _painter(scene, "lite.spz", middle) if (scene / "lite.spz").is_file() else self.painter       # for the depth
             self.colours = self.rough.rgb
+            self.solid &= dense(self.painter, self.solid.shape, self.low)
+        self.gap = ndimage.distance_transform_edt(np.pad(~self.solid, 1))[1:-1, 1:-1, 1:-1] * 0.1
         x, z = self.place((door[0] - middle[0], door[1] - middle[2]) if door else (0.0, 0.0))
         self.true = np.array([x, 0.1, z])                              # where it is
         self.off, self.yaw_off = np.zeros(3), 0.0                      # how wrong its own idea of that is
@@ -209,6 +248,8 @@ class SimDrone:
             got = self.rough.draw(w2c, DEPTH)
             self.rough.rgb = self.colours
             d = np.where(got[..., 3] > 0.6, got[..., 0] / np.maximum(got[..., 3], 1e-3), 0)
+            cube = first_cube(self.solid, self.low, real[:3, :3], real[:3, 3], np.array(DEPTH), REACH)
+            d = np.where((cube < REACH) & ((d == 0) | (d > cube + 0.3)), cube, d)      # scans are see-through from behind, things are not
             d = d * (1 + self.rng.normal(0, 0.004)) + self.rng.normal(0, 1, d.shape) * (0.004 + 0.006 * d * d) * (d > 0)
             d[(d < 0.25) | (d > REACH)] = 0
             jpg = None

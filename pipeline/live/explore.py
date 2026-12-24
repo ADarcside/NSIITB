@@ -229,7 +229,7 @@ def _plan(cubes: Cubes, here: Sequence[float], home: Sequence[float], stops: np.
         return Plan([], 0.0, 0.0, captured, "Nothing left to see")
     spots = spots[np.lexsort((spots[:, 2], spots[:, 0], spots[:, 1]))]
     seconds = dist[number(spots)] * CELL / SPEED + EXTRA
-    back_dist = _travel(go, np.array(b))[0] if go[b] else np.full(len(dist), 0.0)
+    back_dist = _travel(go | may_be(cubes, b, away), np.array(b))[0]   # around the start it may be narrow
     back = back_dist[number(spots)] * CELL / SPEED + EXTRA
     gain = _gains(block, spots + 0.5, target, weight)
     if left is not None:
