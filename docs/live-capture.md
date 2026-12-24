@@ -81,7 +81,7 @@ Everything here was measured with **simulated recordings**: a stand-in phone, fi
 | Drone, K-720, 90 s flight | about 1 min | 10 min | 6.32 x 3.82 x 2.68 m |
 | Old film, K-720, 100 s | sketch after 13 s, measured room after 5 to 10 min | 10 min more | 6.41 x 3.93 m, height from the tape |
 
-A film of 8 minutes needs about 10 minutes until the measured room is there, longer films hardly more, because at most 900 pictures are used.
+A film of 8 minutes needs 10 to 15 minutes until the measured room is there. Longer films need hardly more, because at most 900 pictures are used.
 
 The picture was compared with the true one from the same places (1.0 = as sharp as the true picture): sharpness 0.70 in K-720 and 0.83 in Room 3 from the phone, 0.63 from the old film, 0.64 from the drone. Plain walls and the outlines of thin things are still rougher than in a room trained for hours on a graphics card.
 
