@@ -235,6 +235,23 @@ def drop_specks(shape: Shape, on: np.ndarray, voxel: float, least: int = 60) -> 
 
 # ---------- colours ----------
 
+def motion(frames: Sequence[Frame]) -> np.ndarray:
+    """How fast the camera turned (radians per second) and moved (metres per second) at every picture, along its own axes: x right,
+    y down, z ahead. From the phone if it says so, else from its places a moment before and after."""
+    from scipy.spatial.transform import Rotation
+    out, n, t = np.zeros((len(frames), 6)), len(frames), np.array([f.t for f in frames])
+    r, c = np.array([f.pose[:3, :3] * [1, -1, -1] for f in frames]), np.array([f.pose[:3, 3] for f in frames])
+    for i, f in enumerate(frames):
+        if f.move is not None:
+            out[i] = f.move
+            continue
+        near = [j for j in range(max(0, i - 2), min(n, i + 3)) if frames[j].part == f.part and 0.01 < abs(t[j] - t[i]) < 0.7]
+        if near:                                                       # a smooth curve through them; its slope here
+            off = np.c_[Rotation.from_matrix(r[i].T @ r[near]).as_rotvec(), (c[near] - c[i]) @ r[i]]
+            out[i] = np.linalg.lstsq((t[near] - t[i])[:, None] ** np.arange(1, len(near) + 1), off, rcond=None)[0][0]
+    return out
+
+
 def views_in_room(session: Session, fit: sc.Fit, most: int = 400) -> Tuple[List[Frame], paint.Views, List[np.ndarray]]:
     """The photos, their place in the room, and small copies of them. If there are too many, the sharpest stay."""
     frames, small, grey = [], [], []
@@ -249,6 +266,8 @@ def views_in_room(session: Session, fit: sc.Fit, most: int = 400) -> Tuple[List[
         grey.append(cv2.Laplacian(g, cv2.CV_32F).var() / (g.astype(np.float32).var() + 20.0))
     if not frames:
         raise CaptureError("The recording has no photos")
+    placed = session.placed()
+    move = dict(zip((f.i for f in placed), motion(placed)))
     v = np.array(grey)
     around = np.array([np.median(v[max(0, i - 6):i + 7]) for i in range(len(v))])
     sharp = np.clip(v / np.maximum(around, 1e-9), 0.05, 1.0)
@@ -262,35 +281,40 @@ def views_in_room(session: Session, fit: sc.Fit, most: int = 400) -> Tuple[List[
         pose = np.eye(4)
         pose[:3, :3], pose[:3, 3] = r @ f.pose[:3, :3], fit.matrix[:3, :3] @ f.pose[:3, 3] + fit.matrix[:3, 3]
         w2c.append(paint.to_view(pose))
-    return frames, paint.Views(np.array(w2c), np.array([f.k for f in frames], float), sharp.astype(np.float32)), small
+    return frames, paint.Views(np.array(w2c), np.array([f.k for f in frames], float), sharp.astype(np.float32),
+                               np.array([move[f.i] * [1, 1, 1, fit.scale, fit.scale, fit.scale] for f in frames])), small
 
 
-def colour_tiles(shape: Shape, frames: List[Frame], views: paint.Views, small: List[np.ndarray]
+def in_front(shape: Shape, views: paint.Views) -> Tuple[np.ndarray, float]:
+    """For a small copy of every photo: how far away the surface is. And how much smaller the copy is."""
+    shrink = max(1.0, float(views.k[:, 4:].max()) / 256)
+    wide, tall = (int(np.ceil(v / shrink)) for v in views.k[:, 4:].max(0))
+    return paint.nearest(shape.xyz, 0.5 * float(np.median(np.linalg.norm(shape.ua, axis=1))), views.w2c, views.k, shrink, tall, wide), shrink
+
+
+def colour_tiles(shape: Shape, frames: List[Frame], views: paint.Views, small: List[np.ndarray], front: np.ndarray, shrink: float
                  ) -> Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
     """SUB x SUB colours for every tile, which tiles a photo shows at all, the brightness factor of every photo, and for which tiles
     several photos from different sides show the same colour (then the surface is really where the tile is)."""
-    shrink = max(1.0, float(views.k[:, 4:].max()) / 256)
-    wide, tall = (int(np.ceil(v / shrink)) for v in views.k[:, 4:].max(0))
-    half = 0.5 * float(np.median(np.linalg.norm(shape.ua, axis=1)))
-    front = paint.nearest(shape.xyz, half, views.w2c, views.k, shrink, tall, wide)
-    best, score = paint.choose(shape.xyz, shape.normal, *views, front, shrink)
-    n = len(best)
-    # even out the brightness, on a share of the tiles and the small photos
-    rows = np.random.default_rng(0).permutation(n)[:40000]
-    look = np.zeros((len(rows), paint.KEEP, 3))
+    n = len(shape.xyz)
+    # even out the brightness, on a share of the tiles and the small photos, smeared ones too
+    rows, links = np.random.default_rng(0).permutation(n)[:25000], 6
+    best, _ = paint.choose(shape.xyz[rows], shape.normal[rows], views.w2c, views.k, views.sharp, 0 * views.move, front, shrink, links)
+    look = np.zeros((len(rows), links, 3))
     for f, img in enumerate(small):
-        q, j = np.nonzero(best[rows] == f)
+        q, j = np.nonzero(best == f)
         if len(q):
             p = np.c_[shape.xyz[rows[q]], np.ones(len(q))] @ views.w2c[f].T
             u = (p[:, 0] / p[:, 2] * views.k[f, 0] + views.k[f, 2]) / views.k[f, 4] * img.shape[1] - 0.5
             v = (p[:, 1] / p[:, 2] * views.k[f, 1] + views.k[f, 3]) / views.k[f, 5] * img.shape[0] - 0.5
             look[q, j] = cv2.remap(img, u.astype(np.float32), v.astype(np.float32), cv2.INTER_LINEAR,
                                    borderMode=cv2.BORDER_REPLICATE).reshape(-1, 3)
-    gain = paint.even_out(best[rows], look, len(frames))
+    gain = paint.even_out(best, look, len(frames))
     block, sizes = paint.stack(small)
     usual, count, same, apart = paint.common(shape.xyz, shape.normal, views.w2c, views.k, front, shrink, block, sizes, gain, 30.0)
     usual[(count < 4) | (same < 0.4 * count)] = -1                     # too few, or no common colour: no opinion
-    best, score = paint.choose(shape.xyz, shape.normal, *views, front, shrink, block, sizes, gain, usual, 45.0)
+    best, score = paint.choose(shape.xyz, shape.normal, views.w2c, views.k, views.sharp, views.move * paint.EXPOSURE, front, shrink,
+                               paint.KEEP, block, sizes, gain, usual, 45.0)
 
     colour, total = np.zeros((n, paint.SUB, paint.SUB, 3), np.float32), np.zeros(n, np.float32)
     weight = (score / np.maximum(score[:, :1], 1e-9)) ** 12            # almost only the best photo: blending blurs
@@ -451,7 +475,8 @@ def build(session: Session, site: Union[str, Path], name: Optional[str] = None, 
     whole = Shape(*(np.concatenate([a, b]) for a, b in zip(shape, extra)))
     made_up = np.arange(len(whole.xyz)) >= len(shape.xyz)
     frames, views, small = views_in_room(session, fit)
-    colour, seen, gain, agreed = colour_tiles(whole, frames, views, small)
+    front, shrink = in_front(whole, views)
+    colour, seen, gain, agreed = colour_tiles(whole, frames, views, small, front, shrink)
     unseen = made_up & ~agreed                                         # nobody measured these, but photos show the rest of them
     unseen[made_up] = tidy(whole.xyz[made_up], unseen[made_up], seen[made_up])
     colour[unseen] = mark(Shape(*(v[unseen] for v in whole)))
@@ -463,9 +488,6 @@ def build(session: Session, site: Union[str, Path], name: Optional[str] = None, 
         near = cKDTree(whole.xyz[seen]).query(whole.xyz[bare], workers=-1)[1]
         colour[bare] = colour[seen].mean((1, 2))[near][:, None, None]
     say(f"colours taken from {len(frames)} photos")
-    if keep_state is not None:
-        keep_state.update(whole=whole, colour=colour, plain=unseen, made_up=made_up, frames=frames, views=views, gain=gain, room=room, fit=fit)
-
     # first version
     real, limit = Shape(*(v[~unseen] for v in whole)), 7.0
     full = to_splats(real, colour[~unseen], limit)
@@ -473,6 +495,9 @@ def build(session: Session, site: Union[str, Path], name: Optional[str] = None, 
         limit *= 1.25
         full = to_splats(real, colour[~unseen], limit)
     signs = to_splats(Shape(*(v[unseen] for v in whole)), colour[unseen], limit)
+    if keep_state is not None:
+        keep_state.update(whole=whole, colour=colour, plain=unseen, made_up=made_up, frames=frames, views=views, gain=gain, room=room,
+                          fit=fit, front=front, shrink=shrink, full=full)
     lite = splats_in_room(to_splats(whole, colour, 1e9), stretch)
     final = [float(a * b) for a, b in zip(room, stretch[[0, 2, 1]])]
     first = splats_in_room(together(full, signs), stretch)
@@ -508,7 +533,7 @@ def build(session: Session, site: Union[str, Path], name: Optional[str] = None, 
 
     # better picture
     if polish > 0 and len(frames) >= 12:
-        photos = details.Photos([f.read_image() for f in frames], gain, views.w2c, views.k, views.sharp)
+        photos = details.Photos([f.read_image() for f in frames], gain, views, real, front, shrink)
         free = np.ones(len(full["xyz"]), np.float32)
         for axis, at, _ in planes(room):                               # walls, floor and ceiling stay flat
             free[np.abs(full["xyz"][:, axis] - at) < 0.006] = 0.15

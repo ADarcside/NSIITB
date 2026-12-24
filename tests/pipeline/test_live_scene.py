@@ -2,6 +2,7 @@
 
 import json
 
+import cv2
 import numpy as np
 import pytest
 
@@ -144,3 +145,42 @@ def test_two_programs_write_into_one_site(tmp_path):
     with ThreadPoolExecutor(8) as pool:
         list(pool.map(one, range(40)))
     assert len(n) == 40 and not (root / ".lock").exists()
+
+
+def test_brightness_of_photos_is_evened_out():
+    from pipeline.live import paint
+    rng = np.random.default_rng(0)
+    gain = np.exp(rng.normal(0, 0.15, (40, 3)))
+    first = rng.integers(0, 37, 3000)
+    seen = first[:, None] + np.arange(4)                               # neighbours in time see the same place, as on a walk
+    colour = rng.uniform(40, 150, (3000, 1, 3)) / gain[np.minimum(seen, 39)]
+    colour[::9, 1] *= 0.5                                              # somebody stood in front
+    left = np.log(paint.even_out(np.where(seen < 40, seen, -1), colour, 40) / gain)
+    assert (left - left.mean(0)).std() < 0.01
+
+
+def test_smeared_photos_make_a_sharp_room(tmp_path, monkeypatch):
+    """The hand turns by about 30 degrees per second and every photo takes 1/30 s."""
+    from pipeline.live import details
+    from pipeline.live.polish import Painter
+    from pipeline.live.testroom import picture
+    many, part, k = 84, 7, (220.0, 220.0, 120.0, 160.0, 240, 320)     # 84 moments between two photos, 7 of them are 1/30 s
+    path = walk(40 * many)
+    session = record(tmp_path / "c", path[::many], k=k, busy=True, size=None)
+    for f, i in zip(session.frames, range(0, 40 * many, many)):
+        smeared = np.mean([picture(path[(i + j) % len(path)], k, busy=True)[0].astype(float) for j in range(-(part // 2), part // 2 + 1)], 0)
+        cv2.imwrite(str(f.image), smeared[:, :, ::-1], [cv2.IMWRITE_JPEG_QUALITY, 95])
+    st = {}
+    build(session, tmp_path / "site", polish=0, exact=False, log=quiet, keep_state=st, budget=100_000)
+    real, found, wrong = type(st["whole"])(*(v[~st["plain"]] for v in st["whole"])), [], []
+    find = details.exposed
+    for known in (True, False):
+        monkeypatch.setattr(details, "exposed", lambda *a, **b: found.append(find(*a, **b)) or found[-1] if known else 0.0)
+        p = Painter(st["full"])
+        photos = details.Photos([f.read_image() for f in st["frames"]], st["gain"], st["views"], real, st["front"], st["shrink"])
+        details.improve(p, photos, rounds=2, seconds=900, most=150_000)
+        off = [np.abs(p.draw(photos.w2c[i], k)[20:-20, 20:-20, :3] * 255 - picture(path[i * many], k, busy=True)[0][20:-20, 20:-20]).mean() for i in range(2, 40, 5)]
+        wrong.append(np.mean(off))
+    print("exposure 1/%.0f s, difference to the true pictures %.1f with it, %.1f without" % (1 / max(found[-1], 1e-9), *wrong))
+    assert 1 / 42 < found[-1] < 1 / 21
+    assert wrong[0] < 0.9 * wrong[1]
