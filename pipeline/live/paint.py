@@ -182,6 +182,37 @@ def choose(xyz, normal, w2c, k, sharp, move, front, shrink, keep=KEEP, small=Non
 
 
 @nb.njit(parallel=True, cache=True, fastmath=True)
+def look_past(xyz, w2c, k, depths):
+    """How many depth pictures see a surface at each point, and how many look past it and see something further away. What lies
+    within a pixel of an outline counts for neither."""
+    n, m, h, w = len(xyz), len(w2c), depths.shape[1], depths.shape[2]
+    past, there = np.zeros(n, np.int32), np.zeros(n, np.int32)
+    for i in nb.prange(n):
+        x, y, z = xyz[i, 0], xyz[i, 1], xyz[i, 2]
+        for f in range(m):
+            t = w2c[f]
+            d = t[2, 0] * x + t[2, 1] * y + t[2, 2] * z + t[2, 3]
+            if d < 0.25 or d > 5:
+                continue
+            u = (t[0, 0] * x + t[0, 1] * y + t[0, 2] * z + t[0, 3]) / d * k[f, 0] + k[f, 2]
+            v = (t[1, 0] * x + t[1, 1] * y + t[1, 2] * z + t[1, 3]) / d * k[f, 1] + k[f, 3]
+            if u < 1 or v < 1 or u >= w - 1 or v >= h - 1:
+                continue
+            c, r = int(u), int(v)
+            near, hit = 1e9, False
+            for a in range(r - 1, r + 2):
+                for b in range(c - 1, c + 2):
+                    g = depths[f, a, b] if depths[f, a, b] > 0 else 0.0          # 0: not measured, so nobody knows
+                    near = min(near, g)
+                    hit |= abs(g - d) < 0.03 + 0.02 * d
+            if hit:
+                there[i] += 1
+            elif near > 1.03 * d + 0.05:
+                past[i] += 1
+    return past, there
+
+
+@nb.njit(parallel=True, cache=True, fastmath=True)
 def where_best(xyz, normal, half, w2c, k, front, shrink, best, part, side):
     """For every photo and each of its screen tiles (side pixels, on the photo at size part): the share of the surface there that
     has this photo among its best ones; -1 where no surface shows. half: half the side of a surface tile."""

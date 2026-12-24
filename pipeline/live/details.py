@@ -10,8 +10,7 @@ differ, or that carry fine structure, are collected in 3D, joined into groups an
     thing   small and solid: bottles, books, shoes, a fan
     edge    where larger surfaces meet or end
 
-Then every place learns at full photo size, but only from its best few photos: close, head-on, sharp and hardly smeared by the
-moving hand. How long the photos were exposed, and so how much they are smeared, is found by trying (exposed). Halfway, splats that
+Then every place learns at full photo size from its best photos: close, head-on, sharp and hardly smeared by the moving hand. How long the photos were exposed, and so how much they are smeared, is found by trying (exposed). Halfway, splats that
 are too coarse for what the photos show in their place are cut finer. New splats are added where the model leaves a hole.
 """
 
@@ -29,6 +28,9 @@ from pipeline.live.polish import T, Painter, rates
 
 CELL = 0.08
 KINDS = ("print", "bar", "thing", "edge")
+# which photos teach a place: its best so many, its very best, share of a screen tile that must be among them. Every drawing is
+# smeared like the photo before the two are compared, so photos from a moving hand help too; only the last touch is for the best few.
+MANY, FEW = (40, 12, 0.05), (12, 4, 0.2)
 Log = Callable[[str], None]
 
 
@@ -343,6 +345,22 @@ def aim(p: Painter, photos: Photos, use: Sequence[int], rounds: int = 2, part: f
     return float(np.median(way)) if way else 0.0
 
 
+def drop_ghosts(p: Painter, photos: Photos, depth: Callable[[int], Optional[np.ndarray]], use: Sequence[int], share: float = 0.2) -> int:
+    """Removes splats where no surface can be, because the depth pictures look right past them. Walls stay."""
+    got = [(i, depth(i)) for i in use[::-(-len(use) // 200) or 1]]
+    got = [(i, d) for i, d in got if d is not None]
+    got = [(i, d) for i, d in got if d.shape == got[0][1].shape]
+    rows = np.nonzero(p.free > 0.5)[0]
+    if len(got) < 12 or not len(rows):
+        return 0
+    k = np.array([photos.k[i] * (d.shape[1] / photos.k[i][4]) for i, d in got])
+    past, there = paint.look_past(p.xyz[rows].astype(float), np.array([photos.w2c[i] for i, _ in got]), k, np.stack([d for _, d in got]).astype(np.float32))
+    gone = np.zeros(len(p.xyz), bool)
+    gone[rows] = past > share * (past + there)
+    p.drop(gone)
+    return int(gone.sum())
+
+
 def cut(p: Painter, photos: Photos, use: Sequence[int], most: int, coarse: float = 0.9, plain: float = 0.4) -> int:
     """Splats that are coarser than a pixel of the best photo are cut in halves, those with the largest difference to the photos
     first, until there are most splats. Plain places are left alone."""
@@ -408,13 +426,13 @@ def improve(p: Painter, photos: Photos, depth: Callable[[int], Optional[np.ndarr
 
     n, some = len(use), use
     clock = lambda: f"{time.time() - t0:.0f} s"
-    photos.choose(12, 5)
+    photos.choose(*MANY)
     pace = photos.pace(use)
     some = use[pace <= max(np.quantile(pace, 0.15), min(np.quantile(pace, 0.3), 3 / paint.EXPOSURE))]        # quiet moments
     done = learn(max(80, 0.1 * rounds * n), 0.5, (1.6, 1.3), (1.0, 0.8), 0.05)
     photos.exposure = exposed(p, photos, use, log)
     still = not photos.exposure                                        # nothing is smeared: many views of a place are worth more than the best few
-    photos.choose(*((40, 40, 0.05) if still else (12, 5)))
+    photos.choose(*((40, 40, 0.05) if still else MANY))
     some = use
     bag.clear()
     done += learn(0.3 * rounds * n, 0.5, (1.6, 1.2), (1.0, 0.7), 0.12)
@@ -422,12 +440,13 @@ def improve(p: Painter, photos: Photos, depth: Callable[[int], Optional[np.ndarr
     moved = aim(p, photos, use)
     done += learn(0.6 * rounds * n, 0.5, (1.4, 0.7), (0.7, 0.3), 0.33, 0.6)
     p.drop((p.op < 0.05) & (p.free >= 0))
+    gone = drop_ghosts(p, photos, depth, use)
     log(f"whole room: {done} steps, {new:,} splats added in holes, cameras put right by {moved:.1f} pixels, {clock()}")
 
     groups = find(p, photos, use[::max(1, len(use) // 45)])
     moved = aim(p, photos, use, 1)
     if not still:
-        photos.choose(7, 3)
+        photos.choose(*FEW)
     done = learn(1.5 * rounds * n, 1.0, (1.0, 0.7), (0.3, 0.15), 0.6, 0.25)
     before = clock()
     finer = 0 if still else cut(p, photos, use[::2], most)             # sharp photos gain nothing from it, it only adds noise
@@ -436,5 +455,7 @@ def improve(p: Painter, photos: Photos, depth: Callable[[int], Optional[np.ndarr
     kinds = {k: sum(g.kind == k for g in groups) for k in KINDS}
     log(f"details: {len(groups)} groups (" + ", ".join(f"{v} {k}s" for k, v in kinds.items() if v) + f"), {done} steps, {clock()}")
     p.drop((p.op < 0.05) & (p.free >= 0))
+    gone += drop_ghosts(p, photos, depth, use)
+    log(f"{gone:,} splats that hung in the air removed")
     calm(p)
     return groups
