@@ -273,6 +273,7 @@ def test_what_the_depth_pictures_look_past_is_no_surface():
     ghost = past > 0.2 * (past + there)
     assert ghost[:len(air)].all() and not ghost[len(air):].any() and (there[len(air):] > 0).all()
 
+
 def test_smeared_photos_make_a_sharp_room(tmp_path, monkeypatch):
     """The hand turns by about 30 degrees per second and every photo takes 1/30 s."""
     from pipeline.live import details
