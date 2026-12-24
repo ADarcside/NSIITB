@@ -396,9 +396,11 @@ def walls_in_metres(along, facing, size, pair):
         a, b = low.at, high.at
         far = max(b, limits[k][1]) - min(a, limits[k][0])              # as far as anything was seen
         if abs(np.log(want / (b - a))) > 0.06:
-            hidden = j < 2 and seen[k] and 0.2 < want - (b - a) < 0.75 and min(low.cover, high.cover) < 0.5
+            hidden = seen[k] and 0.2 < want - (b - a) < 0.75 and (
+                min(low.cover, high.cover) < 0.5 if j < 2 else high.cover < 0.5 and (along[:, k] > b + 0.12).mean() > 0.005)
+            why = "something may hide the wall." if j < 2 else "the walls go on above that."
             if hidden or (not seen[k] and want > min(far - 0.15, 0.97 * far)):
-                notes.append(f"Measured {name} {b - a:.2f} m, given {want:.2f} m. The given one is used: something may hide the wall." if hidden else
+                notes.append(f"Measured {name} {b - a:.2f} m, given {want:.2f} m. The given one is used: {why}" if hidden else
                              f"The {name} is from the sizes you gave: " + ("the ceiling was hardly filmed." if j == 2 else "one end was not filmed."))
                 a, b = (a, a + want) if k == 1 or high.cover < low.cover else (b - want, b)
         chosen.append((a, b))

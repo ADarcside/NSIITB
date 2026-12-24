@@ -14,6 +14,7 @@ from __future__ import annotations
 import os
 import shutil
 import tempfile
+import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Callable, Dict, List, NamedTuple, Optional, Sequence, Tuple, Union
@@ -33,7 +34,8 @@ FILMS = (".mp4", ".mov", ".m4v", ".mkv", ".avi", ".webm", ".3gp")
 SIZE = 1280                               # pictures are kept at this size (long side)
 MOST, MOST_LONG = 360, 900                # pictures at most, from a short and from a long film
 LONG_FILM = 200.0                         # seconds
-MOST_DEPTH = 150                          # depth pictures
+MOST_DEPTH, MORE_DEPTH = 150, 400         # depth pictures: always, and as long as there is time
+SPARE = 300.0                             # seconds that depth may take before no more pictures are started
 SOURCES = 6                               # photos that each depth picture is made with
 FOOT = 0.3048
 HELD_AT = 1.45                            # usual height of a phone while filming, when nobody measured the room
@@ -227,10 +229,14 @@ def moved(track: Track, m: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
 
 def measure(photos: Sequence[Path], track: Track, m: np.ndarray, room: Sequence[float], log: Log
             ) -> Tuple[Dict[int, np.ndarray], Dict[int, stereo.View]]:
-    """Depth pictures in metres for up to MOST_DEPTH photos, checked against each other."""
+    """Depth pictures in metres, checked against each other: first of MOST_DEPTH photos from all over the film, then of those
+    between them. More of them find more of the thin and the plain things."""
+    start = time.time()
     r, c = moved(track, m)
     placed = np.nonzero(track.placed)[0]
-    use = placed[np.unique(np.linspace(0, len(placed) - 1, min(MOST_DEPTH, len(placed))).round().astype(int))]
+    spread = lambda n: placed[np.unique(np.linspace(0, len(placed) - 1, min(n, len(placed))).round().astype(int))]
+    use = spread(MOST_DEPTH)
+    use = np.concatenate([use, np.setdiff1d(spread(MORE_DEPTH), use)])
     compare = {i: track.partners.get(i, [])[:SOURCES] for i in use.tolist()}
     use = np.array([i for i in use if len(compare[i]) >= 2], int)
 
@@ -243,6 +249,9 @@ def measure(photos: Sequence[Path], track: Track, m: np.ndarray, room: Sequence[
     found: List[np.ndarray] = []
     with ThreadPoolExecutor() as pool:
         for a in range(0, len(use), 16):                               # a few at a time: a long film has more pictures than fit in memory
+            if a >= MOST_DEPTH and time.time() - start > SPARE:
+                use = use[:a]
+                break
             now = use[a:a + 16].tolist()
             need = sorted(set(now).union(*(compare[i] for i in now)))
             fresh = [i for i in need if i not in views]
