@@ -75,7 +75,7 @@ Everything here was measured with **simulated recordings**: a stand-in phone, fi
 
 | Recording | Room can be walked in | Picture finished | Measured size (true size) |
 | --- | --- | --- | --- |
-| Phone, K-720, 1.5 minutes | 45 s after DONE | 10 min | 6.35 x 3.88 x 2.78 m (6.36 x 3.93 x 2.82) |
+| Phone, K-720, 1.5 minutes | 58 s after DONE | 10 min | 6.35 x 3.88 x 2.78 m (6.36 x 3.93 x 2.82) |
 | Phone, Room 3 | about the same | 10 min | 6.14 x 3.46 x 2.81 m (6.09 x 3.42 x 2.85) |
 | Phone, hall IIT Bombay | about 1.5 min | not timed | 15.96 x 9.81 x 2.93 m (16.0 x 9.7 x 3.05) |
 | Drone, K-720, 90 s flight | about 1 min | 10 min | 6.32 x 3.82 x 2.68 m |
